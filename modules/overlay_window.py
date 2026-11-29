@@ -2903,13 +2903,15 @@ class LyricOverlayWindow(QWidget):
         self.update_lyric_display()
 
     def _verify_move_resize_still_active(self):
-        """Safety unlock in case user clicked without dragging and Windows didn't emit WM_EXITSIZEMOVE."""
+        """Safety unlock loop so _in_size_move / sync_timer can NEVER stay stuck after any click or drag."""
         if not self._in_size_move:
             return
         try:
             lbtn_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
             if not lbtn_down:
                 self._end_move_resize_lock()
+            else:
+                QTimer.singleShot(150, self._verify_move_resize_still_active)
         except Exception:
             self._end_move_resize_lock()
 

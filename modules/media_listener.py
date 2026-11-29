@@ -400,8 +400,10 @@ class MediaListenerWorker(QObject):
                         self.last_win_time = now
                         calc_position = raw_pos
                         calc_captured_at = cap_mono
-                    elif win_is_playing:
+                    elif win_is_playing and self.is_playing:
                         calc_position = self.last_win_pos + (now - self.last_win_time)
+                        if duration and duration > 0:
+                            calc_position = min(duration, calc_position)
                         calc_captured_at = now_mono
                     else:
                         calc_position = self.last_win_pos

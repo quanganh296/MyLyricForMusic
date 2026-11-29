@@ -1,5 +1,13 @@
 # Lịch sử cập nhật LyricNow
 
+## v1.2.2
+- **Sửa triệt để lỗi ghép nhầm bài nhạc Nhật/Hàn/Trung sang bài khác có lời tiếng Anh (ví dụ `小野大輔 - ドラマティック` bị nhận nhầm sang `ラブ・ドラマティック` / `"Love is War"`):**
+  - Siết chặt thuật toán đối chiếu tên bài CJK/Kana/Hangul trong `is_valid_match` (từ chối ghép 1 phần tên bài thiếu từ đầu như `ラブ・ドラマティック` ↔ `ドラマティック`), tự động loại bỏ các bản `Off Vocal` / `Instrumental` / `翻自` (cover) và chặn kết quả sai nghệ sĩ.
+  - Nâng cấp NetEase với xếp hạng đầy đủ theo nghệ sĩ + thời lượng bài hát và đối chiếu chéo LRCLIB ↔ NetEase cho nhạc quốc tế; tự động xóa và tải lại các bản cache ghép nhầm từ phiên bản cũ.
+- **Chấm dứt tình trạng kẹt đứng im ở đoạn dạo đầu hoặc kẹt cứng 1 dòng lời:**
+  - Sửa vòng kiểm tra mở khóa kéo cửa sổ (`_verify_move_resize_still_active`) lặp lại liên tục đến khi thả chuột để `sync_timer` không bao giờ bị dừng vĩnh viễn sau khi di chuyển tab/cửa sổ lâu hơn `220ms`.
+  - Sửa lỗi cộng dồn thời gian tạm dừng khi phát tiếp trong `media_listener.py` (không còn nhảy cóc xuống cuối bài rồi đứng im).
+
 ## v1.2.1
 - **Chấm dứt độ trễ làm lời bài hát chạy chậm hơn YouTube:**
   - Neo mốc thời gian phát bằng `time.monotonic()` ngay tại vi giây đọc đồng hồ GSMTC (`MediaState.captured_at`), loại bỏ hoàn toàn độ trễ `150ms–450ms` bị mất do chu kỳ đọc ảnh bìa và hàng đợi tín hiệu giữa các luồng.

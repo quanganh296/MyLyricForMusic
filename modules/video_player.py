@@ -509,12 +509,12 @@ class RoundedVideoDisplay(QWidget):
         elif not is_playing and p_state == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
 
-        # Sync timestamp if drift exceeds 1.5 seconds
+        # Sync timestamp if drift exceeds 0.9 seconds
         dur_ms = self.player.duration()
         if dur_ms > 0:
             target_ms = min(int(position_sec * 1000), max(0, dur_ms - 500))
             curr_ms = self.player.position()
-            if abs(curr_ms - target_ms) > 1500:
+            if abs(curr_ms - target_ms) > 900:
                 self.player.setPosition(target_ms)
 
     def stop_video(self, clear_artwork: bool = False):

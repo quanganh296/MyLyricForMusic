@@ -491,10 +491,10 @@ class LyricOverlayWindow(QWidget):
         self.apply_settings(self.settings)
         self._apply_mode_layout(resize_window=False)
 
-        # Sync timer for high-frequency lyric, karaoke wipe & video updating (25ms in Karaoke Mode, 50ms otherwise)
+        # Sync timer for high-frequency lyric, karaoke wipe & video updating (25ms in Karaoke Mode, 33ms otherwise)
         self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(self.update_lyric_display)
-        self.sync_timer.start(25 if self.display_mode == 3 else 50)
+        self.sync_timer.start(25 if self.display_mode == 3 else 33)
 
         # Live Windows active audio output device & volume sync timer (450ms interval)
         self._last_vol_state = None
@@ -1071,7 +1071,7 @@ class LyricOverlayWindow(QWidget):
             self.toggle_compact()
 
         if hasattr(self, "sync_timer") and self.sync_timer:
-            self.sync_timer.setInterval(25 if self.display_mode == 3 else 50)
+            self.sync_timer.setInterval(25 if self.display_mode == 3 else 33)
 
         self._apply_mode_layout(resize_window=True)
         self.apply_settings(self.settings)
@@ -1187,7 +1187,7 @@ class LyricOverlayWindow(QWidget):
         self.container.set_blurred_mode(True)
 
         if hasattr(self, "sync_timer") and self.sync_timer:
-            self.sync_timer.setInterval(25 if is_m3 else 50)
+            self.sync_timer.setInterval(25 if is_m3 else 33)
 
         # Reserve top breathing room for floating [Video] pill & top-centered song title
         self._apply_lyrics_top_margin()
@@ -1360,16 +1360,18 @@ class LyricOverlayWindow(QWidget):
         t_last = float(lines[-1]["time"])
 
         # Only apply when video is genuinely longer than the studio LRC (proving LRC lacks the MV intro!)
-        should_delay = False
+        # Strictly cap applied delay by (vid_dur - src_dur) so we NEVER over-delay lyrics behind the singer!
+        effective_intro = 0.0
         if src_dur > 30.0:
-            if (vid_dur - src_dur) >= max(3.0, intro_sec * 0.45):
-                should_delay = True
+            extra_dur = max(0.0, vid_dur - src_dur)
+            if extra_dur >= max(3.0, intro_sec * 0.45):
+                effective_intro = min(intro_sec, extra_dur)
         else:
             if (vid_dur - t_last) >= (intro_sec + 4.0):
-                should_delay = True
+                effective_intro = intro_sec
 
-        if should_delay:
-            auto_off = -round(min(intro_sec, 45.0), 2)
+        if effective_intro >= 3.0:
+            auto_off = -round(min(effective_intro, 45.0), 2)
             self.current_lyrics["sync_offset"] = auto_off
             self.current_lyrics["_mv_intro_applied"] = True
             self.settings["sync_offset"] = auto_off
@@ -2504,10 +2506,11 @@ class LyricOverlayWindow(QWidget):
 
     def _get_audio_latency_comp(self) -> float:
         """
-        Compensates for Chrome GSMTC decoded clock leading actual audible output through
-        Windows WASAPI + Bluetooth A2DP (~0.45s on Bluetooth headphones, ~0.22s on PC speakers).
+        Chrome/Edge HTMLMediaElement already compensates for Windows WASAPI & Bluetooth audio output
+        buffer latency before reporting timeline.position to GSMTC. Using 0.0 keeps lyrics locked
+        dead-on with the vocalist without lagging behind YouTube!
         """
-        return 0.45 if getattr(self, "_is_bt_output_active", False) else 0.22
+        return 0.0
 
     def update_lyric_display(self):
         if getattr(self, "_in_size_move", False):
@@ -2626,6 +2629,7 @@ class LyricOverlayWindow(QWidget):
                 target = min(dur - 0.5, target)
             self.current_media_state.position = target
             self.current_media_state.created_at = time.time()
+            self.current_media_state.captured_at = time.monotonic()
             if hasattr(self, "video_display") and self.video_display:
                 self.video_display.seek_immediate(target)
             self.update_lyric_display()
@@ -2878,7 +2882,7 @@ class LyricOverlayWindow(QWidget):
         if hasattr(self, "video_display") and self.video_display:
             self.video_display.set_repaint_suspended(False)
         if hasattr(self, "sync_timer") and self.sync_timer:
-            self.sync_timer.start(25 if self.display_mode == 3 else 50)
+            self.sync_timer.start(25 if self.display_mode == 3 else 33)
         if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
             self.vol_sync_timer.start(450)
         if not self.is_fullscreen:

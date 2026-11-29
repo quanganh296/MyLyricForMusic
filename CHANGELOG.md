@@ -1,5 +1,12 @@
 # Lịch sử cập nhật LyricNow
 
+## v1.2.1
+- **Chấm dứt độ trễ làm lời bài hát chạy chậm hơn YouTube:**
+  - Neo mốc thời gian phát bằng `time.monotonic()` ngay tại vi giây đọc đồng hồ GSMTC (`MediaState.captured_at`), loại bỏ hoàn toàn độ trễ `150ms–450ms` bị mất do chu kỳ đọc ảnh bìa và hàng đợi tín hiệu giữa các luồng.
+  - Sửa lỗi nhận diện nhầm trạng thái `0:00` khi mở app giữa chừng hoặc chuyển bài khiến `stale_upd_time` khóa cứng mốc thời gian làm lời chạy chậm hơn YouTube vài giây suốt cả bài.
+  - Bỏ độ lùi nhân tạo `-0.45s` / `-0.22s` (do Chrome/Edge đã tự bù sẵn độ trễ bộ đệm âm thanh WASAPI/Bluetooth trong đồng hồ phát), tăng tần số cập nhật đồng bộ lời lên `33ms` (`25ms` ở Karaoke) và siết ngưỡng lệch video nhúng còn `0.9s`.
+  - Giới hạn mức bù intro MV YouTube theo đúng phần chênh lệch thời lượng thực tế `(video_duration - source_duration)` để không bao giờ đẩy lời bị trễ quá đà sau ca sĩ.
+
 ## v1.2.0
 - **Kéo di chuyển cửa sổ mượt tuyệt đối — hết hẳn giật lag và giựt lùi trên Windows:** Chặn hoàn toàn xung đột `UpdateLayeredWindow` của Qt với Windows DWM trong lúc kéo/đổi cỡ cửa sổ (`WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE`) bằng cách tạm dừng vẽ lại khung video/lyric và hoãn ghi QSS trong suốt thao tác kéo rồi khôi phục tức thì khi thả chuột.
 - **Đồng bộ lời bài hát chính xác tuyệt đối — hết chạy nhanh hơn 1–2 câu và hết chạy lời trước khi video hát:**

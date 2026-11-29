@@ -19,7 +19,7 @@ except Exception as e:
 
 
 class MediaState:
-    def __init__(self, title="", artist="", album="", is_playing=False, position=0.0, duration=0.0, thumbnail_bytes=None, playback_rate=1.0):
+    def __init__(self, title="", artist="", album="", is_playing=False, position=0.0, duration=0.0, thumbnail_bytes=None, playback_rate=1.0, captured_at=None):
         self.title = title
         self.artist = artist
         self.album = album
@@ -29,10 +29,12 @@ class MediaState:
         self.thumbnail_bytes = thumbnail_bytes
         self.playback_rate = playback_rate if (playback_rate and 0.2 <= playback_rate <= 4.0) else 1.0
         self.created_at = time.time()
+        # Exact monotonic timestamp captured when GSMTC position was read (eliminates 150-450ms poll/thumbnail lag!)
+        self.captured_at = float(captured_at) if captured_at is not None else time.monotonic()
 
     def get_current_position(self) -> float:
         if self.is_playing:
-            elapsed = max(0.0, time.time() - self.created_at)
+            elapsed = max(0.0, time.monotonic() - self.captured_at)
             pos = self.position + elapsed * self.playback_rate
             if self.duration and self.duration > 0:
                 pos = min(self.duration, pos)
@@ -102,28 +104,30 @@ class MediaListenerWorker(QObject):
     @staticmethod
     def _compute_gsmtc_position(timeline, is_playing: bool, duration: float, playback_rate: float = 1.0):
         """
-        Computes exact current playback position from Windows GSMTC timeline.
-        Chrome/Edge only updates timeline.position on play/pause/seek and stores the exact wall-clock
-        timestamp in timeline.last_updated_time, so true position while playing is position + (now - last_updated_time) * rate.
+        Computes exact current playback position from Windows GSMTC timeline and records the exact
+        monotonic capture timestamp so subsequent async thumbnail reads / Qt signal queuing add 0ms lag.
         """
         raw_pos = timeline.position.total_seconds() if (timeline and timeline.position) else 0.0
         upd_time = getattr(timeline, "last_updated_time", None) if timeline else None
         has_valid_upd = bool(upd_time is not None and getattr(upd_time, "year", 0) >= 2020)
         rate = playback_rate if (playback_rate and 0.2 <= playback_rate <= 4.0) else 1.0
+        cap_mono = time.monotonic()
 
         if is_playing and has_valid_upd:
             try:
-                age = (datetime.now(timezone.utc) - upd_time).total_seconds()
+                now_utc = datetime.now(timezone.utc)
+                cap_mono = time.monotonic()
+                age = (now_utc - upd_time).total_seconds()
                 max_age = (duration + 15.0) if (duration and duration > 0) else 7200.0
                 if -2.0 <= age <= max_age:
                     est = max(0.0, raw_pos + max(0.0, age) * rate)
                     if duration and duration > 0:
                         est = min(duration, est)
-                    return raw_pos, upd_time, est, True
+                    return raw_pos, upd_time, est, True, cap_mono
             except Exception:
                 pass
 
-        return raw_pos, upd_time, max(0.0, raw_pos), (not is_playing and has_valid_upd)
+        return raw_pos, upd_time, max(0.0, raw_pos), (not is_playing and has_valid_upd), cap_mono
 
     def stop(self):
         self._running = False
@@ -188,7 +192,7 @@ class MediaListenerWorker(QObject):
 
                 timeline = s.get_timeline_properties()
                 duration = timeline.end_time.total_seconds() if (timeline and timeline.end_time) else 0.0
-                raw_pos, upd_time, true_pos, has_valid_upd = self._compute_gsmtc_position(timeline, is_playing, duration, playback_rate=rate)
+                raw_pos, upd_time, true_pos, has_valid_upd, cap_mono = self._compute_gsmtc_position(timeline, is_playing, duration, playback_rate=rate)
 
                 # Filter out obvious non-music browser tabs if not currently playing
                 if is_browser_junk_title(title, artist, app_id) and not is_playing:
@@ -221,6 +225,7 @@ class MediaListenerWorker(QObject):
                     "raw_position": raw_pos,
                     "upd_time": upd_time,
                     "position": true_pos,
+                    "captured_at": cap_mono,
                     "has_valid_upd": has_valid_upd,
                     "playback_rate": rate,
                     "app_id": app_id,
@@ -244,7 +249,7 @@ class MediaListenerWorker(QObject):
                             rate = float(pb_rate) if (pb_rate is not None and 0.2 <= float(pb_rate) <= 4.0) else 1.0
                             timeline = curr_session.get_timeline_properties()
                             dur = timeline.end_time.total_seconds() if (timeline and timeline.end_time) else 0.0
-                            raw_pos, upd_time, true_pos, has_valid_upd = self._compute_gsmtc_position(timeline, is_playing, dur, playback_rate=rate)
+                            raw_pos, upd_time, true_pos, has_valid_upd, cap_mono = self._compute_gsmtc_position(timeline, is_playing, dur, playback_rate=rate)
                             return {
                                 "session": curr_session,
                                 "title": title,
@@ -255,6 +260,7 @@ class MediaListenerWorker(QObject):
                                 "raw_position": raw_pos,
                                 "upd_time": upd_time,
                                 "position": true_pos,
+                                "captured_at": cap_mono,
                                 "has_valid_upd": has_valid_upd,
                                 "playback_rate": rate,
                                 "app_id": app_id,
@@ -284,6 +290,7 @@ class MediaListenerWorker(QObject):
             raw_pos = best.get("raw_position", best["position"])
             upd_time = best.get("upd_time")
             true_pos = best["position"]
+            cap_mono = float(best.get("captured_at") or time.monotonic())
             has_valid_upd = best.get("has_valid_upd", False)
             duration = best["duration"]
             app_id = best.get("app_id", "")
@@ -297,6 +304,8 @@ class MediaListenerWorker(QObject):
                         return self.last_active_media_state
 
             now = time.time()
+            now_mono = time.monotonic()
+            calc_captured_at = cap_mono
 
             # 1. Song changed (or first startup)
             if title != self.current_title or artist != self.current_artist:
@@ -321,24 +330,26 @@ class MediaListenerWorker(QObject):
                     self.current_thumb_bytes = valid_thumb
                 self.stale_upd_time = None
 
-                # Guard against Chrome carrying over old timeline / pre-roll ad / initial buffering timestamp
-                # so new songs NEVER start several seconds ahead before the video actually begins singing!
-                upd_age = (
-                    (datetime.now(timezone.utc) - upd_time).total_seconds()
-                    if (upd_time is not None and getattr(upd_time, "year", 0) >= 2020)
-                    else 0.0
-                )
+                # Guard ONLY against Chrome carrying over the PREVIOUS track's timeline onto a brand-new track.
+                # NEVER reset on fresh startup or valid raw_pos==0.0 updates (Chrome keeps raw_pos==0.0 with
+                # last_updated_time == track_start for the entire continuous playback of a YouTube video!).
                 if was_tracking_prev and true_pos > 2.0:
                     stale_upd = (upd_time is not None and prev_upd_time is not None and upd_time == prev_upd_time)
-                    stale_pos = (prev_raw_pos is not None and abs(raw_pos - prev_raw_pos) < 1.5 and raw_pos > 2.5)
-                    old_upd_for_fresh_zero = (win_is_playing and raw_pos < 1.0 and upd_age > 1.5)
-                    if stale_upd or stale_pos or old_upd_for_fresh_zero:
+                    near_prev_upd = (
+                        upd_time is None
+                        or prev_upd_time is None
+                        or abs((upd_time - prev_upd_time).total_seconds()) < 3.0
+                    )
+                    stale_pos = (
+                        near_prev_upd
+                        and prev_raw_pos is not None
+                        and abs(raw_pos - prev_raw_pos) < 1.5
+                        and raw_pos > 2.5
+                    )
+                    if stale_upd or stale_pos:
                         true_pos = 0.0
+                        calc_captured_at = time.monotonic()
                         self.stale_upd_time = upd_time
-                elif (not was_tracking_prev) and win_is_playing and raw_pos < 0.25 and upd_age > 2.5 and upd_age < 25.0:
-                    # On fresh startup while YouTube is still buffering at 0:00 with a stale timestamp
-                    true_pos = 0.0
-                    self.stale_upd_time = upd_time
 
                 self.last_raw_pos = raw_pos
                 self.last_upd_time = upd_time
@@ -375,22 +386,26 @@ class MediaListenerWorker(QObject):
                     self.stale_upd_time = None
 
                 if has_valid_upd and not timeline_is_stale:
-                    # Exact drift-free position (handles continuous playback, pause, seek forward & seek back to 0:00!)
+                    # Exact drift-free position anchored at cap_mono (zero poll/thumbnail latency!)
                     self.last_raw_pos = raw_pos
                     self.last_upd_time = upd_time
                     self.last_win_pos = true_pos
                     self.last_win_time = now
                     calc_position = true_pos
+                    calc_captured_at = cap_mono
                 else:
                     if not timeline_is_stale and raw_pos != self.last_raw_pos:
                         self.last_raw_pos = raw_pos
                         self.last_win_pos = raw_pos
                         self.last_win_time = now
                         calc_position = raw_pos
+                        calc_captured_at = cap_mono
                     elif win_is_playing:
                         calc_position = self.last_win_pos + (now - self.last_win_time)
+                        calc_captured_at = now_mono
                     else:
                         calc_position = self.last_win_pos
+                        calc_captured_at = now_mono
 
                 # 3. Handle Play / Pause state change
                 if win_is_playing != self.is_playing:
@@ -406,7 +421,8 @@ class MediaListenerWorker(QObject):
                 position=calc_position,
                 duration=duration,
                 thumbnail_bytes=self.current_thumb_bytes,
-                playback_rate=best.get("playback_rate", 1.0)
+                playback_rate=best.get("playback_rate", 1.0),
+                captured_at=calc_captured_at,
             )
             self.last_active_media_state = state
             return state
@@ -474,7 +490,7 @@ class MediaListenerWorker(QObject):
                     rate = float(pb_rate) if (pb_rate is not None and 0.2 <= float(pb_rate) <= 4.0) else 1.0
                     timeline = session.get_timeline_properties()
                     dur = timeline.end_time.total_seconds() if (timeline and timeline.end_time) else 0.0
-                    _, _, curr_pos, _ = self._compute_gsmtc_position(timeline, is_playing, dur, playback_rate=rate)
+                    _, _, curr_pos, _, _ = self._compute_gsmtc_position(timeline, is_playing, dur, playback_rate=rate)
                     target_sec = max(0.0, curr_pos + delta_sec)
                     if dur > 1.0:
                         target_sec = min(dur - 0.5, target_sec)

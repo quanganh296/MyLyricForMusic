@@ -32,6 +32,7 @@ def _norm_match_tokens(text: str) -> set:
 class VideoStreamResolver(QThread):
     """Background worker that resolves the EXACT YouTube video ID and direct playable MP4 stream URL."""
     video_id_found = Signal(str, str)        # req_key, video_id (emitted immediately so video ID locks!)
+    original_title_found = Signal(str, str, str, str)  # req_key, video_id, orig_title, orig_author
     intro_offset_found = Signal(str, str, float)  # req_key, video_id, non-music intro duration (sec)
     artwork_fetched = Signal(str, bytes)     # req_key, thumb_bytes (emitted immediately before yt-dlp)
     resolved = Signal(str, str, str, bytes)  # req_key, video_id, stream_url, thumb_bytes
@@ -167,6 +168,24 @@ class VideoStreamResolver(QThread):
         # Emit resolved video_id immediately so parent locks onto this exact video across Mode 3 Video toggles!
         self.video_id_found.emit(self.req_key, vid)
 
+        # Fetch untranslated original title via YouTube oEmbed (~0.12s) to defeat YouTube auto-translated titles!
+        try:
+            oe = requests.get(
+                f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                timeout=2.5,
+            )
+            if oe.status_code == 200 and not self._cancelled:
+                od = oe.json()
+                ot = str(od.get("title") or "").strip()
+                oa = str(od.get("author_name") or "").strip()
+                if ot:
+                    self.original_title_found.emit(self.req_key, vid, ot, oa)
+        except Exception:
+            pass
+        if self._cancelled:
+            return
+
         thumb_bytes = self._fetch_thumbnail_bytes(vid)
         if self._cancelled:
             return
@@ -229,6 +248,7 @@ class RoundedVideoDisplay(QWidget):
     """
     clicked = Signal()
     video_id_resolved = Signal(str, str)            # req_key, locked YouTube video_id
+    original_title_resolved = Signal(str, str, str, str)  # req_key, video_id, orig_title, orig_author
     intro_offset_resolved = Signal(str, str, float) # req_key, video_id, MV intro sec
     artwork_ready = Signal(str, bytes)              # req_key, thumb_bytes (HD YouTube thumbnail)
     video_frame_artwork_ready = Signal(str, QImage) # req_key, decoded video frame fallback
@@ -377,6 +397,7 @@ class RoundedVideoDisplay(QWidget):
             need_audio=False, artwork_only=artwork_only, duration=duration
         )
         self.resolver.video_id_found.connect(self._on_video_id_found)
+        self.resolver.original_title_found.connect(self._on_original_title_found)
         self.resolver.intro_offset_found.connect(self._on_intro_offset_found)
         self.resolver.artwork_fetched.connect(self._on_artwork_fetched)
         self.resolver.resolved.connect(self._on_stream_resolved)
@@ -429,6 +450,11 @@ class RoundedVideoDisplay(QWidget):
             return
         self.current_video_id = vid
         self.video_id_resolved.emit(req_key, vid)
+
+    def _on_original_title_found(self, req_key: str, vid: str, orig_title: str, orig_author: str):
+        if req_key != self.current_req_key or not orig_title:
+            return
+        self.original_title_resolved.emit(req_key, vid, orig_title, orig_author)
 
     def _on_intro_offset_found(self, req_key: str, vid: str, intro_sec: float):
         if req_key != self.current_req_key or intro_sec < 3.0:
@@ -564,6 +590,7 @@ class RoundedVideoDisplay(QWidget):
             old_r.cancel()
             try:
                 old_r.video_id_found.disconnect()
+                old_r.original_title_found.disconnect()
                 old_r.intro_offset_found.disconnect()
                 old_r.artwork_fetched.disconnect()
                 old_r.resolved.disconnect()

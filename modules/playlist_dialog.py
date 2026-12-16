@@ -19,6 +19,7 @@ class PlaylistDialog(QDialog):
     multiple YouTube playlists by URL, managing tracks, and playing directly inside LyricNow!
     """
     play_requested = Signal(dict, int)       # playlist_dict, track_index
+    playlist_updated = Signal(object)        # playlist_dict_or_none (updates playlist name pill on overlay)
     prev_track_requested = Signal()
     next_track_requested = Signal()
     stop_playlist_requested = Signal()
@@ -516,6 +517,9 @@ class PlaylistDialog(QDialog):
             self.lbl_status.setText(tr(self.app_lang, "pl_import_ok", title=playlist_dict["title"], count=n_tracks))
             self.lbl_status.setVisible(True)
             self._reload_playlist_list(select_id=playlist_dict["id"])
+            # Update the named Playlist pill button below song title on the overlay & auto-hide this dialog!
+            self.playlist_updated.emit(playlist_dict)
+            QTimer.singleShot(80, self.close)
         else:
             self.lbl_status.setStyleSheet("color: #f87171; font-size: 12px;")
             self.lbl_status.setText(err_msg or tr(self.app_lang, "pl_import_err"))
@@ -533,6 +537,8 @@ class PlaylistDialog(QDialog):
             self.stop_playlist_requested.emit()
         self._selected_pl_id = None
         self._reload_playlist_list()
+        remaining = self.store.get_all()
+        self.playlist_updated.emit(remaining[0] if remaining else None)
 
     def _reload_playlist_list(self, select_id: str = None):
         self.pl_list.blockSignals(True)

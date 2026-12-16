@@ -539,48 +539,88 @@ class LyricsProvider:
             if cjk_hits < 3:
                 return False
 
+        # Guard 3: Vietnamese title/artist (with Vietnamese diacritics, no foreign-music hint) with NO artist match
+        # must never accept pure-English/foreign lyrics (e.g. 'Hằng ssi - LETTING GO' -> 'Hollow Front')
+        if (not artist_matched) and self._VI_DIACRITIC_RE.search(req_title) and not self._has_intl_script(req_title) and not self._FOREIGN_HINT_RE.search(req_title):
+            vi_hits = len(self._VI_DIACRITIC_RE.findall(sample))
+            if vi_hits < 2:
+                return False
+
         return True
+
+    _GENERIC_CHANNEL_WORDS = {
+        'official', 'music', 'video', 'lyric', 'lyrics', 'vietsub', 'engsub', 'feat',
+        'featuring', 'topic', 'audio', 'full', 'track', 'version', 'ver', 'remix',
+        'cover', 'live', 'acoustic', 'solo', 'demo', 'piano', 'lofi', 'slowed', 'speed',
+        'sped', 'reverb', 'karaoke', 'ost', 'hd', '4k', 'mv', 'pv', 'amv', 'romaji',
+        'pinyin', 'sub', 'channel', 'entertainment', 'records', 'studio', 'studios',
+        'production', 'productions', 'media', 'nhac', 'phim', 'the', 'and', 'for', 'you',
+        'with', 'from', 'this', 'that', 'youtube', 'vevo', 'lantis', '1thek', 'vpop',
+        'kpop', 'jpop', 'cpop', 'anime', 'tiktok', 'trend', 'trending', 'hot', 'chill',
+        'hay', 'nhat', 'tuyen', 'tap', 'tre', 'buon', 'viet', 'ballad', 'playlist',
+        'album', 'mixtape', 'mix', 'mashup', 'nonstop', 'radio', 'daily', 'hub', 'best',
+        'top', 'new', 'song', 'songs', 'hits', 'hit', 'short', 'shorts', 'performance',
+        'visualizer', 'teaser', 'prod', 'present', 'presents', 'label', 'tv', 'fan'
+    }
+    _STOP_2CHAR = {
+        'ft', 'mv', 'hd', '4k', 'ep', 'op', 'ed', 'by', 'to', 'in', 'on', 'of', 'at',
+        'is', 'it', 'my', 'me', 'we', 'us', 'no', 'so', 'do', 'go', 'up', 'be', 'am',
+        'la', 'va', 'co', 'em', 'ta', 'da', 'de', 've', 'tu', 'di', 'ra', 'vo', 'ma',
+        'oi', 'ko', 'tv', 'vn', 'jp', 'kr', 'cn', 'uk', 'us', 'pv', 'cd'
+    }
 
     def _extract_expected_artist_tokens(self, req_title: str, req_artist: str = "", res_title: str = "") -> tuple:
         """
         Extracts meaningful artist tokens from BOTH req_artist (channel/artist) and non-title parts
-        of req_title (e.g. 'Michita', '愛海' from 'vietsub + lyrics | Cry for me - Michita ft 愛海').
+        of req_title (e.g. 'Hằng ssi', 'Michita', '愛海', 'Vũ', 'IU').
         Returns (title_artist_tokens, channel_artist_tokens).
         """
-        stop_meta = {
-            'official', 'music', 'video', 'lyric', 'lyrics', 'vietsub', 'engsub', 'feat',
-            'featuring', 'topic', 'audio', 'full', 'track', 'version', 'ver', 'remix',
-            'cover', 'live', 'acoustic', 'solo', 'demo', 'piano', 'lofi', 'slowed',
-            'karaoke', 'ost', 'hd', '4k', 'mv', 'pv', 'amv', 'romaji', 'pinyin', 'sub',
-            'channel', 'entertainment', 'records', 'studio', 'production', 'media',
-            'nhac', 'phim', 'the', 'and', 'for', 'you', 'with', 'from', 'this', 'that'
-        }
-        tok_pat = re.compile(r'[a-z0-9]{3,}|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}')
+        stop_meta = self._GENERIC_CHANNEL_WORDS
+        tok_pat = re.compile(r'[a-z0-9]{2,}|[\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}')
+
+        def _filter_lat(toks: set) -> set:
+            out = set()
+            for t in toks:
+                if t in stop_meta:
+                    continue
+                if t.isdigit() and (len(t) <= 2 or (1990 <= int(t) <= 2039)):
+                    continue
+                if len(t) == 2 and t in self._STOP_2CHAR:
+                    continue
+                out.add(t)
+            return out
 
         res_title_toks = set(tok_pat.findall(self._fold_latin(res_title or "")))
-        raw_title_toks = set(tok_pat.findall(self._fold_latin(req_title or "")))
-        raw_title_cjk = set(re.findall(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}', req_title or ""))
-        res_title_cjk = set(re.findall(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}', res_title or ""))
+        raw_title_toks = _filter_lat(set(tok_pat.findall(self._fold_latin(req_title or ""))))
+        raw_title_cjk = set(re.findall(r'[\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}', req_title or ""))
+        res_title_cjk = set(re.findall(r'[\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}', res_title or ""))
 
-        title_artist_toks = (raw_title_toks - res_title_toks - stop_meta) | (raw_title_cjk - res_title_cjk)
+        title_artist_toks = (raw_title_toks - res_title_toks) | (raw_title_cjk - res_title_cjk)
         norm_a = self._normalize_artist(req_artist or "")
-        chan_toks = (set(tok_pat.findall(self._fold_latin(norm_a))) - stop_meta) | set(
-            re.findall(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}', norm_a)
-        )
+        chan_lat = _filter_lat(set(tok_pat.findall(self._fold_latin(norm_a))))
+        chan_cjk = set(re.findall(r'[\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}', norm_a))
+        chan_toks = chan_lat | chan_cjk
         return title_artist_toks, chan_toks
 
     def _check_artist_match(self, req_title: str, req_artist: str, res_title: str, res_artist: str) -> tuple:
         """
         Checks whether res_artist/res_title matches the requested artist (either from YouTube title
-        like 'Cry for me - Michita ft 愛海' or from GSMTC artist).
+        like 'Hằng ssi - LETTING GO' / 'Cry for me - Michita ft 愛海' or from GSMTC artist).
         Returns (matched: bool, has_explicit_title_artist: bool, hit_count: int).
         """
         title_art_toks, chan_toks = self._extract_expected_artist_tokens(req_title, req_artist, res_title)
         res_meta_f = self._fold_latin(f"{res_title or ''} {res_artist or ''}")
         res_meta_raw = f"{res_title or ''} {res_artist or ''}".lower()
+        res_meta_compact = re.sub(r'[^a-z0-9]+', '', res_meta_f)
+        res_word_set = set(re.findall(r'[a-z0-9]+', res_meta_f))
 
-        title_hits = sum(1 for tok in title_art_toks if (tok in res_meta_f or tok in res_meta_raw))
-        chan_hits = sum(1 for tok in chan_toks if (tok in res_meta_f or tok in res_meta_raw))
+        def _tok_in_res(tok: str) -> bool:
+            if len(tok) == 2 and tok.isascii():
+                return tok in res_word_set
+            return (tok in res_meta_f) or (tok in res_meta_raw) or (len(tok) >= 4 and tok in res_meta_compact)
+
+        title_hits = sum(1 for tok in title_art_toks if _tok_in_res(tok))
+        chan_hits = sum(1 for tok in chan_toks if _tok_in_res(tok))
         has_title_artist = bool(title_art_toks)
         matched = (title_hits > 0) or (chan_hits > 0)
         return matched, has_title_artist, title_hits + chan_hits
@@ -601,20 +641,37 @@ class LyricsProvider:
     def _is_wrong_artist_mismatch(self, req_title: str, req_artist: str, res_title: str, res_artist: str,
                                   target_dur: float = 0.0, source_dur: float = 0.0) -> bool:
         """
-        Rejects auto-matched tracks from a clearly different artist when the YouTube title
-        explicitly names an artist (e.g. '小野大輔 - ドラマティック' vs 'Masayuki Suzuki/伊原六花'),
-        while still allowing cross-script Romanization (e.g. '米津玄師' vs 'Kenshi Yonezu') when duration aligns.
+        Strictly rejects auto-matched tracks from a clearly different artist across ALL scripts
+        when the title explicitly names an artist (e.g. 'Hằng ssi - LETTING GO' vs 'Hollow Front',
+        '小野大輔 - ドラマティック' vs 'Masayuki Suzuki/伊原六花'), while still allowing:
+        1) Fan reupload channels whose video title only contains the song title (e.g. 'Trạm Cảm Xúc' -> 'Sơn Tùng M-TP'),
+        2) Cross-script Romanization (e.g. '米津玄師 - Lemon' vs 'Kenshi Yonezu') when duration aligns.
         """
         art_ok, has_title_art, _ = self._check_artist_match(req_title, req_artist, res_title, res_artist)
         if art_ok or not has_title_art:
             return False
+
         if target_dur > 30.0 and source_dur > 30.0 and abs(float(source_dur) - float(target_dur)) > 25.0:
             return True
+
+        res_artist_str = (res_artist or "").strip()
+        if not res_artist_str:
+            return False
+
         title_art_toks, _ = self._extract_expected_artist_tokens(req_title, req_artist, res_title)
-        req_has_cjk_art = any(self._has_intl_script(tok) for tok in title_art_toks)
-        res_has_cjk_art = self._has_intl_script(res_artist or "")
-        # Both requested and returned artists use CJK script with zero overlap -> definitely different artists!
-        if req_has_cjk_art and res_has_cjk_art:
+        req_has_cjk = any(self._has_intl_script(tok) for tok in title_art_toks)
+        req_has_lat = any(not self._has_intl_script(tok) for tok in title_art_toks)
+        res_has_cjk = self._has_intl_script(res_artist_str)
+        res_has_lat = bool(re.search(r'[a-z]{2,}', self._fold_latin(res_artist_str)))
+
+        # Same-script explicit title-artist mismatch with zero overlap -> definitively different artist!
+        if req_has_cjk and res_has_cjk:
+            return True
+        if req_has_lat and res_has_lat:
+            return True
+
+        # Cross-script only (e.g. Kanji title artist vs Romanized LRCLIB artist): require close duration if known
+        if target_dur > 30.0 and source_dur > 30.0 and abs(float(source_dur) - float(target_dur)) > 20.0:
             return True
         return False
 
@@ -1017,11 +1074,14 @@ class LyricsProvider:
                 )
                 cached_art_ok = True
                 if not is_manual:
-                    c_matched, c_has_title_art, _ = self._check_artist_match(
-                        title, clean_a, cached_data.get("title", ""), cached_data.get("artist", "")
-                    )
-                    if c_has_title_art and not c_matched:
+                    c_res_t = cached_data.get("title", "")
+                    c_res_a = cached_data.get("artist", "")
+                    if self._is_wrong_artist_mismatch(title, clean_a, c_res_t, c_res_a, duration, cached_src_dur):
                         cached_art_ok = False
+                    else:
+                        c_matched, c_has_title_art, _ = self._check_artist_match(title, clean_a, c_res_t, c_res_a)
+                        if c_has_title_art and not c_matched:
+                            cached_art_ok = False
                 cached_title_ok = is_manual or self.is_valid_match(title, cached_data.get("title", ""), req_artist=clean_a)
                 cached_script_ok = is_manual or self._is_lyric_script_compatible(title, cached_lines, artist_matched=cached_art_ok)
                 req_is_remix = bool(re.search(r'(?i)\b(remix|bootleg|cover|live|lofi|slowed)\b', title or ""))
@@ -1235,18 +1295,17 @@ class LyricsProvider:
 
                         artists = ", ".join([a.get("name", "") for a in sug.get("artists", []) if a.get("name")])
                         sug_dur = float(sug.get("duration") or 0.0)
+                        if self._is_unwanted_instrumental_or_cover(req_title, res_title):
+                            continue
+                        if self._is_wrong_artist_mismatch(req_title, req_artist, res_title, artists, duration, sug_dur):
+                            continue
                         score = 0.0
 
-                        # Artist match bonus (check against both channel artist AND artist named in YouTube title)
-                        artists_f = self._fold_latin(artists)
+                        # Artist match bonus (unified check against both channel artist AND artist named in YouTube title)
+                        artist_matched, _, art_hits = self._check_artist_match(req_title, req_artist, res_title, artists)
                         req_title_f = self._fold_latin(req_title)
-                        artist_matched = False
-                        if norm_req_a and norm_req_a in artists_f:
-                            score += 150.0
-                            artist_matched = True
-                        elif artists_f and any(tok in req_title_f for tok in re.findall(r'[a-z0-9]{3,}', artists_f)):
-                            score += 110.0
-                            artist_matched = True
+                        if artist_matched:
+                            score += 150.0 + min(80.0, art_hits * 25.0)
 
                         # If artist does NOT match AND ZingMP3 title has extra words not in req_title (e.g. 'Hoàn Hảo Hơn' vs 'Hoàn Hảo | B RAY'), skip so LRCLIB can provide the exact track!
                         if not artist_matched and req_title:
@@ -1288,7 +1347,7 @@ class LyricsProvider:
                     if l_resp.status_code == 200 and l_resp.content:
                         lrc_text = l_resp.content.decode("utf-8", errors="replace").lstrip("\ufeff")
                         parsed = self.parse_lrc(lrc_text)
-                        if parsed and self._is_lyric_script_compatible(req_title, parsed):
+                        if parsed and self._is_lyric_script_compatible(req_title, parsed, artist_matched=is_art_match):
                             return {
                                 "title": res_title,
                                 "artist": artists,

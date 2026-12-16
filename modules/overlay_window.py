@@ -494,6 +494,11 @@ class LyricOverlayWindow(QWidget):
 
         # Built-in YouTube Playlist player state (0ms synced master audio clock + video/lyrics!)
         self._last_gsmtc_state = None
+        self._resolved_orig_title = ""
+        self._resolved_orig_artist = ""
+        self._orig_title_retried_gen = -1
+        self._pill_playlist_title = ""
+        self._pill_playlist_count = 0
         self._playlist_active = False
         self._active_playlist = None
         self._playlist_tracks = []
@@ -776,6 +781,7 @@ class LyricOverlayWindow(QWidget):
         self.video_display = RoundedVideoDisplay(self.container)
         self.video_display.clicked.connect(self.toggle_play_pause)
         self.video_display.video_id_resolved.connect(self._on_video_id_resolved)
+        self.video_display.original_title_resolved.connect(self._on_youtube_original_title_resolved)
         self.video_display.intro_offset_resolved.connect(self._on_youtube_intro_offset_resolved)
         self.video_display.artwork_ready.connect(self._on_hd_artwork_ready)
         self.video_display.video_frame_artwork_ready.connect(self._on_video_frame_artwork_ready)
@@ -801,6 +807,15 @@ class LyricOverlayWindow(QWidget):
         self.lbl_song_info = SongTitleOverlay(self.container)
         self.lbl_song_info.setText("Đang chờ phát nhạc...")
         self.lbl_song_info.raise_()
+
+        # Clickable Playlist Name Pill directly below Song Title (appears after importing/updating a YouTube playlist!)
+        self.btn_playlist_pill = QPushButton("", self.container)
+        self.btn_playlist_pill.setObjectName("PlaylistNamePill")
+        self.btn_playlist_pill.setIcon(IconFactory.create_icon("playlist", "#38bdf8", 11))
+        self.btn_playlist_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_playlist_pill.clicked.connect(self.request_playlist.emit)
+        self.btn_playlist_pill.setVisible(False)
+        self.btn_playlist_pill.raise_()
 
         # ---------------------------------------------------------
         # 3. Media Controls Bar & Volume Control & Resizable Grip
@@ -964,18 +979,20 @@ class LyricOverlayWindow(QWidget):
         self.btn_karaoke_video.raise_()
 
     def _apply_lyrics_top_margin(self):
-        """Reserves exact vertical top margin for floating [Video] pill & top-centered song title."""
+        """Reserves exact vertical top margin for floating [Video] pill, song title & optional Playlist pill."""
         if not hasattr(self, "lyrics_box"):
             return
+        has_pl_pill = bool(getattr(self, "_pill_playlist_title", "")) and not self.is_compact
+        extra_pl = 28 if has_pl_pill else 0
         if self.is_compact:
             top_m = 2
         elif self.display_mode == 1:
             top_m = 2
         elif self.display_mode == 2:
-            top_m = 28
+            top_m = 28 + extra_pl
         else:
             # Mode 3: Video ON reserves room for [Video] pill; Video OFF reserves [Video] pill + centered title
-            top_m = 26 if self.karaoke_show_video else 58
+            top_m = 26 if self.karaoke_show_video else (58 + extra_pl)
         self.lyrics_box.setContentsMargins(4, top_m, 4, 2)
 
     def _compute_song_title_rect(self) -> QRect:
@@ -993,6 +1010,7 @@ class LyricOverlayWindow(QWidget):
         if stage_g.width() <= 40 or stage_g.height() <= 30:
             stage_g = QRect(16, 44, max(120, cw - 32), max(60, ch - 92))
 
+        has_pl_pill = bool(getattr(self, "_pill_playlist_title", "")) and not self.is_compact
         has_video = (self.display_mode == 1) or (self.display_mode == 3 and self.karaoke_show_video)
         if has_video:
             _, right_r, _ = self.split_stage._split_rects()
@@ -1001,7 +1019,8 @@ class LyricOverlayWindow(QWidget):
             tx = stage_g.x() + right_r.x() + int(round(vr.x()))
             ty = stage_g.y() + right_r.y() + int(round(vr.y() + vr.height())) + 6
             tw = max(140, int(round(vr.width())))
-            max_y = stage_g.y() + stage_g.height() - th
+            reserve_below = 28 if has_pl_pill else 0
+            max_y = stage_g.y() + stage_g.height() - th - reserve_below
             if ty > max_y:
                 ty = max(stage_g.y(), max_y)
             return QRect(tx, ty, tw, th)
@@ -1017,17 +1036,66 @@ class LyricOverlayWindow(QWidget):
             ty = max(stage_g.y() - 2, 36)
         return QRect(tx, ty, tw, th)
 
+    def set_playlist_pill(self, playlist_dict):
+        """Shows or updates the clickable Playlist Name pill button directly beneath the song title."""
+        if isinstance(playlist_dict, dict) and playlist_dict.get("title"):
+            self._pill_playlist_title = str(playlist_dict.get("title") or "").strip()
+            self._pill_playlist_count = len(playlist_dict.get("tracks") or [])
+        else:
+            self._pill_playlist_title = ""
+            self._pill_playlist_count = 0
+        self._apply_lyrics_top_margin()
+        self._update_song_title_position(animate=False)
+
+    def _position_playlist_pill(self, title_rect: QRect):
+        if not hasattr(self, "btn_playlist_pill"):
+            return
+        pl_title = getattr(self, "_pill_playlist_title", "")
+        if self.is_compact or not pl_title or not title_rect.isValid() or title_rect.width() <= 20:
+            self.btn_playlist_pill.setVisible(False)
+            return
+
+        count = int(getattr(self, "_pill_playlist_count", 0) or 0)
+        suffix = f" ({count})" if count > 0 else ""
+        full_label = f"{pl_title}{suffix}"
+        max_pill_w = max(110, title_rect.width() - 8)
+        fm = QFontMetrics(self.btn_playlist_pill.font())
+        elided = fm.elidedText(full_label, Qt.TextElideMode.ElideRight, max(60, max_pill_w - 36))
+        pill_w = min(max_pill_w, max(96, fm.horizontalAdvance(elided) + 38))
+        pill_h = 24
+        pill_x = title_rect.x() + max(0, (title_rect.width() - pill_w) // 2)
+        pill_y = title_rect.y() + title_rect.height() + 4
+
+        stage_g = self.split_stage.geometry()
+        if stage_g.height() > 40:
+            max_pill_y = stage_g.y() + stage_g.height() - pill_h
+            if pill_y > max_pill_y:
+                pill_y = max(title_rect.y() + title_rect.height() + 1, max_pill_y)
+
+        self.btn_playlist_pill.setText(f" {elided}")
+        self.btn_playlist_pill.setToolTip(
+            tr(self._lang(), "pl_pill_tip", title=pl_title, count=count)
+        )
+        accent = self.adaptive_palette.get("accent_hex", "#38bdf8") if isinstance(self.adaptive_palette, dict) else "#38bdf8"
+        self.btn_playlist_pill.setIcon(IconFactory.create_icon("playlist", accent, 11))
+        self.btn_playlist_pill.setGeometry(pill_x, pill_y, pill_w, pill_h)
+        self.btn_playlist_pill.setVisible(True)
+        self.btn_playlist_pill.raise_()
+
     def _update_song_title_position(self, animate: bool = False):
         if not hasattr(self, "lbl_song_info"):
             return
         if self.is_compact:
             self.lbl_song_info.setVisible(False)
+            if hasattr(self, "btn_playlist_pill"):
+                self.btn_playlist_pill.setVisible(False)
             return
         self.lbl_song_info.setVisible(True)
         target = self._compute_song_title_rect()
         if target.isValid() and target.width() > 4:
             self.lbl_song_info.move_to_rect(target, animate=animate)
             self.lbl_song_info.raise_()
+            self._position_playlist_pill(target)
             if self.btn_karaoke_video.isVisible():
                 self.btn_karaoke_video.raise_()
 
@@ -1393,6 +1461,40 @@ class LyricOverlayWindow(QWidget):
             return
         if not self.current_video_id:
             self.current_video_id = vid
+
+    def _on_youtube_original_title_resolved(self, req_key: str, vid: str, orig_title: str, orig_author: str):
+        """
+        Receives the true untranslated YouTube video title from oEmbed (defeating YouTube's English
+        auto-translation like 'Hằng ssi - LETTING GO' -> 'Hằng ssi - NHẸ BUÔNG | Official Music Video').
+        """
+        if not orig_title:
+            return
+        if req_key and self._current_video_req_key and req_key != self._current_video_req_key:
+            return
+        self._resolved_orig_title = orig_title.strip()
+        self._resolved_orig_artist = (orig_author or "").strip()
+        self._maybe_retry_lyrics_with_orig_title()
+
+    def _maybe_retry_lyrics_with_orig_title(self):
+        """Retries lyric search using YouTube's true untranslated title when auto-translated title yielded no lyrics."""
+        orig_t = (getattr(self, "_resolved_orig_title", "") or "").strip()
+        if not orig_t or not self.current_media_state:
+            return
+        if getattr(self, "_orig_title_retried_gen", -1) == self._track_gen:
+            return
+        cur_t = (self.current_media_state.title or "").strip()
+        if orig_t.lower() == cur_t.lower():
+            return
+        # Skip if user manually applied custom lyrics or we already have synced lyrics!
+        if self.current_lyrics:
+            src_str = str(self.current_lyrics.get("source") or "")
+            if ("Manual" in src_str) or ("Custom" in src_str) or self.current_lyrics.get("has_real_timestamps"):
+                return
+        self._orig_title_retried_gen = self._track_gen
+        orig_a = (getattr(self, "_resolved_orig_artist", "") or self.current_media_state.artist or "").strip()
+        cur_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+        print(f"[Overlay] Retrying lyrics with original untranslated YouTube title: '{orig_t}' (was '{cur_t}')")
+        self._start_async_lyric_fetch(self._track_gen, orig_t, orig_a, cur_dur, is_recheck=True)
 
     def _on_youtube_intro_offset_resolved(self, req_key: str, vid: str, intro_sec: float):
         """Stores SponsorBlock non-music MV intro length and aligns studio-timed lyrics cleanly."""
@@ -1952,6 +2054,21 @@ class LyricOverlayWindow(QWidget):
                 background-color: rgba(255, 255, 255, 0.22);
                 border: 1px solid rgba(255, 255, 255, 0.45);
             }}
+            #PlaylistNamePill {{
+                background-color: rgba(15, 23, 42, 0.56);
+                color: #f8fafc;
+                border: 1px solid rgba(255, 255, 255, 0.28);
+                border-radius: 12px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 600;
+                font-family: 'Segoe UI', 'Yu Gothic UI', 'Malgun Gothic', 'Microsoft YaHei UI', sans-serif;
+            }}
+            #PlaylistNamePill:hover {{
+                background-color: rgba(255, 255, 255, 0.22);
+                border: 1px solid {accent_hex};
+                color: #ffffff;
+            }}
             QSizeGrip {{
                 width: 14px;
                 height: 14px;
@@ -1963,6 +2080,7 @@ class LyricOverlayWindow(QWidget):
             self.slider_vol.set_visual_state(muted=self.slider_vol._muted_visual, accent_hex=accent_hex)
         self._last_fit_style_key = None
         QTimer.singleShot(0, self._position_karaoke_video_btn)
+        QTimer.singleShot(0, lambda: self._update_song_title_position(animate=False))
 
         # Refresh or start translation when settings change
         if self.current_lyrics:
@@ -2364,6 +2482,9 @@ class LyricOverlayWindow(QWidget):
         self._maybe_apply_mv_intro_offset()
         self.update_lyric_display()
         self._trigger_translation_if_needed()
+        # If auto-translated title yielded no lyrics & oEmbed original title is already resolved, retry once!
+        if (not lyrics_data or not lyrics_data.get("has_real_timestamps")) and not is_recheck:
+            self._maybe_retry_lyrics_with_orig_title()
 
     # ---------------------------------------------------------
     # Media & Lyrics Sync
@@ -2432,6 +2553,9 @@ class LyricOverlayWindow(QWidget):
             self._last_gsmtc_thumb_bytes = None
             self.current_video_id = None
             self._pending_yt_intro_sec = 0.0
+            self._resolved_orig_title = ""
+            self._resolved_orig_artist = ""
+            self._orig_title_retried_gen = -1
             self.current_lyrics = None
             self.current_line_index = -99
             self.settings["sync_offset"] = 0.0
@@ -2845,10 +2969,14 @@ class LyricOverlayWindow(QWidget):
         self._active_track_identity = (title, artist)
         self.current_video_id = vid
         self._pending_yt_intro_sec = 0.0
+        self._resolved_orig_title = ""
+        self._resolved_orig_artist = ""
+        self._orig_title_retried_gen = -1
         self.current_lyrics = None
         self.current_line_index = -99
         self.settings["sync_offset"] = 0.0
         self._reset_track_artwork(clear_display=True)
+        self.set_playlist_pill(playlist_dict)
 
         if self._pl_audio_player:
             self._pl_audio_player.stop()
@@ -2934,6 +3062,29 @@ class LyricOverlayWindow(QWidget):
 
         self._pl_cached_video_id = vid
         self._pl_cached_video_url = video_url
+
+        # Recover true untranslated YouTube title (e.g. 'Hằng ssi - NHẸ BUÔNG' when playlist flat title was auto-translated!)
+        orig_t = str(info.get("title") or "").strip()
+        orig_a = str(info.get("artist") or "").strip()
+        if orig_t and self.current_media_state:
+            self._resolved_orig_title = orig_t
+            self._resolved_orig_artist = orig_a
+            if orig_t.lower() != (self.current_media_state.title or "").strip().lower():
+                self.current_media_state.title = orig_t
+                if orig_a:
+                    self.current_media_state.artist = orig_a
+                if 0 <= self._playlist_index < len(self._playlist_tracks):
+                    self._playlist_tracks[self._playlist_index]["title"] = orig_t
+                    if orig_a:
+                        self._playlist_tracks[self._playlist_index]["artist"] = orig_a
+                pl_tag = f"[{self._playlist_index + 1}/{len(self._playlist_tracks)}] "
+                disp_a = orig_a or self.current_media_state.artist
+                self.lbl_song_info.setText(f"{pl_tag}{orig_t} - {disp_a}" if disp_a else f"{pl_tag}{orig_t}")
+                # Force lyric re-fetch with the true untranslated title!
+                if not (self.current_lyrics and self.current_lyrics.get("has_real_timestamps")):
+                    self._orig_title_retried_gen = self._track_gen
+                    eff_dur = dur if dur > 10.0 else float(self.current_media_state.duration or 0.0)
+                    self._start_async_lyric_fetch(self._track_gen, orig_t, disp_a, eff_dur, is_recheck=True)
 
         if self.current_media_state and dur > 10.0:
             self.current_media_state.duration = dur

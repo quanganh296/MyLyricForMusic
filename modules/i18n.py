@@ -191,6 +191,7 @@ STRINGS = {
         "pl_tracks_unit": "bài hát",
         "pl_now_playing": "Đang phát",
         "pl_stream_err": "Lỗi luồng phát — bấm Bài Tiếp để chuyển bài",
+        "pl_pill_tip": "Playlist: {title} ({count} bài hát) — Nhấn để mở danh sách Playlist",
     },
     "en": {
         "app_title": "LyricNow {ver} - Floating Lyrics",
@@ -354,6 +355,7 @@ STRINGS = {
         "pl_tracks_unit": "tracks",
         "pl_now_playing": "Now Playing",
         "pl_stream_err": "Stream error — click Next to skip",
+        "pl_pill_tip": "Playlist: {title} ({count} tracks) — Click to open Playlist tab",
     },
     "ja": {
         "app_title": "LyricNow {ver} - フローティング歌詞",

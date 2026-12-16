@@ -159,6 +159,9 @@ class LyricOverlayApp:
         self.overlay.settings_autosave.connect(save_settings)
 
         # Show Overlay
+        saved_pls = self.playlist_store.get_all()
+        if saved_pls:
+            self.overlay.set_playlist_pill(saved_pls[0])
         self.overlay.show()
         self.media_thread.start()
         self.bt_thread.start()
@@ -331,6 +334,7 @@ class LyricOverlayApp:
         dlg = PlaylistDialog(self.playlist_store, parent=self.overlay)
         dlg.setModal(False)
         dlg.play_requested.connect(self.overlay.play_playlist_track)
+        dlg.playlist_updated.connect(self.overlay.set_playlist_pill)
         dlg.prev_track_requested.connect(self.overlay.play_prev_playlist_track)
         dlg.next_track_requested.connect(lambda: self.overlay.play_next_playlist_track(manual=True))
         dlg.stop_playlist_requested.connect(self.overlay.stop_playlist_mode)

@@ -75,6 +75,8 @@ def fetch_youtube_playlist(url_or_id: str, max_items: int = 200) -> dict:
         "ignoreerrors": True,
         "playlistend": max(1, int(max_items or 200)),
         "socket_timeout": 12,
+        "http_headers": {"Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.5"},
+        "extractor_args": {"youtube": {"lang": ["vi"]}},
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(pl_url, download=False)
@@ -140,11 +142,31 @@ def resolve_youtube_media_streams(video_id: str, want_video: bool = True) -> dic
         "no_warnings": True,
         "skip_download": True,
         "socket_timeout": 10,
+        "http_headers": {"Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.5"},
+        "extractor_args": {"youtube": {"lang": ["vi"]}},
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
     if not info or not isinstance(info, dict):
         return {}
+
+    # Always prefer YouTube oEmbed's untranslated original title when available
+    orig_title = str(info.get("title") or "").strip()
+    orig_artist = str(info.get("channel") or info.get("uploader") or "").strip()
+    try:
+        oe = requests.get(
+            f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=2.5,
+        )
+        if oe.status_code == 200:
+            od = oe.json()
+            if od.get("title"):
+                orig_title = str(od["title"]).strip()
+            if od.get("author_name") and not orig_artist:
+                orig_artist = str(od["author_name"]).strip()
+    except Exception:
+        pass
 
     fmts = [f for f in (info.get("formats") or []) if isinstance(f, dict) and f.get("url")]
 
@@ -206,8 +228,8 @@ def resolve_youtube_media_streams(video_id: str, want_video: bool = True) -> dic
 
     return {
         "video_id": video_id,
-        "title": str(info.get("title") or "").strip(),
-        "artist": str(info.get("channel") or info.get("uploader") or "").strip(),
+        "title": orig_title,
+        "artist": orig_artist,
         "duration": round(dur, 1) if dur > 0 else 0.0,
         "audio_url": audio_url or "",
         "video_url": video_url or "",

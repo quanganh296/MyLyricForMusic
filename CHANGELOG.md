@@ -1,5 +1,13 @@
 # Lịch sử cập nhật LyricNow
 
+## v1.3.1
+- **Chấm dứt triệt để lỗi nhận nhầm lời sang bài khác sai nghệ sĩ (ví dụ `Hằng ssi - LETTING GO` bị hiện lời tiếng Anh của `Hollow Front`):**
+  - Nâng cấp `_is_wrong_artist_mismatch` chặn triệt để mọi kết quả sai nghệ sĩ trên cả hệ chữ Latin/Việt/Anh lẫn CJK (đồng bộ kiểm tra cho cả ZingMP3, LRCLIB, NetEase và tự xóa cache cũ ghép nhầm), đồng thời hỗ trợ chuẩn tên nghệ sĩ 2 ký tự (`Vũ.`, `IU`, `CL`...) và giữ nguyên hỗ trợ phiên âm Latin/CJK (`米津玄師` ↔ `Kenshi Yonezu`).
+  - Tự động khôi phục tiêu đề YouTube gốc chưa bị YouTube tự dịch sang tiếng Anh qua `oEmbed` và `lang=vi` (ví dụ khôi phục `Hằng ssi - LETTING GO` → `Hằng ssi - NHẸ BUÔNG | Official Music Video`) rồi tự động lấy đúng lời chuẩn tiếng Việt (`Nhẹ Buông - Hằng ssi`) cho cả chế độ Playlist lẫn trình duyệt.
+- **Tối ưu trải nghiệm Playlist YouTube:**
+  - Sau khi thêm hoặc cập nhật xong Playlist từ link YouTube, cửa sổ dán Playlist tự động ẩn đi gọn gàng.
+  - Tự động hiển thị **nút bấm mang tên Playlist** ngay bên dưới phần tên bài hát trên cửa sổ nổi; bấm vào nút này sẽ mở lại nhanh danh sách Playlist.
+
 ## v1.3.0
 - **Tính năng mới: Thêm & Phát Playlist YouTube trực tiếp từ link Playlist YouTube:**
   - Thêm nút **Playlist** ngay trên thanh công cụ cửa sổ nổi (và tự nhận diện link playlist nếu dán trong hộp thoại Tìm kiếm), giao diện kính mờ đồng bộ nền ảnh bìa/video của ứng dụng.

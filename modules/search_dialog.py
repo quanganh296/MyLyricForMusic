@@ -108,6 +108,7 @@ class _RemoteLrcWorker(QThread):
 
 class SearchDialog(QDialog):
     lyric_selected = Signal(dict)  # Emits selected lyric data dict
+    playlist_link_requested = Signal(str)  # Emits YouTube playlist URL to open Playlist dialog
 
     def __init__(self, lyrics_provider, initial_query="", parent=None):
         super().__init__(parent)
@@ -635,6 +636,13 @@ class SearchDialog(QDialog):
         if not query:
             return
 
+        # Route pure YouTube playlist links directly into the Playlist Manager dialog
+        from modules.playlist_manager import extract_youtube_playlist_id
+        if extract_youtube_playlist_id(query) and not self.provider.extract_youtube_id(query):
+            self.playlist_link_requested.emit(query)
+            self.close()
+            return
+
         self._online_req_id += 1
         req_id = self._online_req_id
         if self._online_worker is not None:
@@ -694,6 +702,11 @@ class SearchDialog(QDialog):
 
         yt_id = self.provider.extract_youtube_id(url_text)
         if not yt_id:
+            from modules.playlist_manager import extract_youtube_playlist_id
+            if extract_youtube_playlist_id(url_text):
+                self.playlist_link_requested.emit(url_text)
+                self.close()
+                return
             QMessageBox.warning(
                 self, "Link không hợp lệ",
                 "Đường link không đúng định dạng YouTube.\n\n"

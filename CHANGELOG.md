@@ -1,5 +1,12 @@
 # Lịch sử cập nhật LyricNow
 
+## v1.3.0
+- **Tính năng mới: Thêm & Phát Playlist YouTube trực tiếp từ link Playlist YouTube:**
+  - Thêm nút **Playlist** ngay trên thanh công cụ cửa sổ nổi (và tự nhận diện link playlist nếu dán trong hộp thoại Tìm kiếm), giao diện kính mờ đồng bộ nền ảnh bìa/video của ứng dụng.
+  - Hỗ trợ nhập không giới hạn nhiều Playlist từ link `youtube.com/playlist?list=...`, `music.youtube.com/playlist?list=...`, hoặc link bài hát có kèm `&list=...`; tải ngầm siêu nhanh không gây giật lời/video đang chạy và tự lưu vào `playlists.json` cạnh ứng dụng.
+  - **Phát nhạc trực tiếp có tiếng + Video MV + đồng bộ lời 0ms ngay trong LyricNow** (không cần mở tab trình duyệt), hỗ trợ tìm nhanh bài trong playlist, Trộn bài (Shuffle), Lặp danh sách / Lặp 1 bài, tự động chuyển bài tiếp theo, tua `-10s/+10s`, và nút **Dừng Playlist** để quay lại bắt sóng Chrome/Edge/Spotify tức thì.
+  - Nâng cấp ưu tiên luồng phát HLS (`m3u8` AAC & H.264) giúp phát âm thanh và video MV ổn định, không gặp lỗi `403 Forbidden`.
+
 ## v1.2.2
 - **Sửa triệt để lỗi ghép nhầm bài nhạc Nhật/Hàn/Trung sang bài khác có lời tiếng Anh (ví dụ `小野大輔 - ドラマティック` bị nhận nhầm sang `ラブ・ドラマティック` / `"Love is War"`):**
   - Siết chặt thuật toán đối chiếu tên bài CJK/Kana/Hangul trong `is_valid_match` (từ chối ghép 1 phần tên bài thiếu từ đầu như `ラブ・ドラマティック` ↔ `ドラマティック`), tự động loại bỏ các bản `Off Vocal` / `Instrumental` / `翻自` (cover) và chặn kết quả sai nghệ sĩ.

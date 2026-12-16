@@ -56,6 +56,14 @@ class IconFactory:
         "download": "fa5s.download",
         "external_link": "fa5s.external-link-alt",
         "arrow_up": "fa5s.arrow-circle-up",
+        "playlist": "fa5s.list-ul",
+        "shuffle": "fa5s.random",
+        "repeat": "fa5s.redo",
+        "trash": "fa5s.trash-alt",
+        "refresh": "fa5s.sync-alt",
+        "stop": "fa5s.stop",
+        "play": "fa5s.play",
+        "pause": "fa5s.pause",
     }
 
     @classmethod

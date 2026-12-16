@@ -54,10 +54,13 @@ from modules.bt_battery_monitor import BluetoothBatteryWorker
 from modules.overlay_window import LyricOverlayWindow
 from modules.settings_dialog import SettingsDialog
 from modules.search_dialog import SearchDialog
+from modules.playlist_manager import PlaylistStore
+from modules.playlist_dialog import PlaylistDialog
 from modules.version import APP_VERSION
 from modules.updater import UpdateCheckWorker, MandatoryUpdateDialog, cleanup_old_update_artifacts
 
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+PLAYLISTS_FILE = os.path.join(BASE_DIR, "playlists.json")
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 ICO_FILE = os.path.join(RESOURCE_DIR, "assets", "app_icon.ico")
 ICON_FILE = os.path.join(RESOURCE_DIR, "assets", "app_icon.png")
@@ -127,6 +130,7 @@ class LyricOverlayApp:
         self.settings = load_settings()
         self.cache_manager = LyricsCache(CACHE_DIR)
         self.lyrics_provider = LyricsProvider(self.cache_manager)
+        self.playlist_store = PlaylistStore(PLAYLISTS_FILE)
 
         # 1. Initialize Media Listener Worker in QThread
         self.media_thread = QThread()
@@ -150,6 +154,7 @@ class LyricOverlayApp:
         # 3. Connect Overlay signals
         self.overlay.request_settings.connect(self.open_settings)
         self.overlay.request_search.connect(self.open_search)
+        self.overlay.request_playlist.connect(self.open_playlist)
         self.overlay.request_exit.connect(self.exit_app)
         self.overlay.settings_autosave.connect(save_settings)
 
@@ -166,6 +171,7 @@ class LyricOverlayApp:
         self._old_update_workers = []
         self._active_modal = None
         self._search_dialog = None
+        self._playlist_dialog = None
         self._exiting = False
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.check_for_updates)
@@ -215,6 +221,17 @@ class LyricOverlayApp:
                 except Exception:
                     pass
                 self._search_dialog = None
+            if getattr(self, "_playlist_dialog", None) is not None:
+                try:
+                    self._playlist_dialog.close()
+                except Exception:
+                    pass
+                self._playlist_dialog = None
+            if hasattr(self.overlay, "stop_playlist_mode"):
+                try:
+                    self.overlay.stop_playlist_mode()
+                except Exception:
+                    pass
             if getattr(self.overlay, "_audio_popup", None):
                 try:
                     self.overlay._audio_popup.close()
@@ -280,6 +297,7 @@ class LyricOverlayApp:
         dlg = SearchDialog(self.lyrics_provider, initial_query=current_query, parent=self.overlay)
         dlg.setModal(False)
         dlg.lyric_selected.connect(self.overlay.set_custom_lyrics)
+        dlg.playlist_link_requested.connect(self.open_playlist)
         dlg.finished.connect(lambda _r, d=dlg: self._on_search_dialog_finished(d))
         self._search_dialog = dlg
         dlg.show()
@@ -289,6 +307,52 @@ class LyricOverlayApp:
     def _on_search_dialog_finished(self, dlg):
         if getattr(self, "_search_dialog", None) is dlg:
             self._search_dialog = None
+        try:
+            dlg.deleteLater()
+        except Exception:
+            pass
+
+    def open_playlist(self, import_url: str = ""):
+        if isinstance(import_url, bool):
+            import_url = ""
+        if getattr(self, "_playlist_dialog", None) is not None:
+            try:
+                if self._playlist_dialog.isVisible():
+                    self._playlist_dialog.raise_()
+                    self._playlist_dialog.activateWindow()
+                    if import_url:
+                        self._playlist_dialog.import_url_directly(import_url)
+                    return
+                self._playlist_dialog.close()
+            except Exception:
+                pass
+            self._playlist_dialog = None
+
+        dlg = PlaylistDialog(self.playlist_store, parent=self.overlay)
+        dlg.setModal(False)
+        dlg.play_requested.connect(self.overlay.play_playlist_track)
+        dlg.prev_track_requested.connect(self.overlay.play_prev_playlist_track)
+        dlg.next_track_requested.connect(lambda: self.overlay.play_next_playlist_track(manual=True))
+        dlg.stop_playlist_requested.connect(self.overlay.stop_playlist_mode)
+        dlg.shuffle_toggled.connect(self.overlay.set_playlist_shuffle)
+        dlg.repeat_changed.connect(self.overlay.set_playlist_repeat)
+        self.overlay.playlist_state_changed.connect(dlg.sync_playback_state)
+        dlg.sync_playback_state(self.overlay.get_playlist_state())
+        dlg.finished.connect(lambda _r, d=dlg: self._on_playlist_dialog_finished(d))
+        self._playlist_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        if import_url:
+            QTimer.singleShot(40, lambda u=import_url: dlg.import_url_directly(u) if getattr(self, "_playlist_dialog", None) is dlg else None)
+
+    def _on_playlist_dialog_finished(self, dlg):
+        try:
+            self.overlay.playlist_state_changed.disconnect(dlg.sync_playback_state)
+        except Exception:
+            pass
+        if getattr(self, "_playlist_dialog", None) is dlg:
+            self._playlist_dialog = None
         try:
             dlg.deleteLater()
         except Exception:
@@ -307,6 +371,17 @@ class LyricOverlayApp:
             except Exception:
                 pass
             self._search_dialog = None
+        if getattr(self, "_playlist_dialog", None) is not None:
+            try:
+                self._playlist_dialog.close()
+            except Exception:
+                pass
+            self._playlist_dialog = None
+        if hasattr(self.overlay, "stop_playlist_mode"):
+            try:
+                self.overlay.stop_playlist_mode()
+            except Exception:
+                pass
         if getattr(self, "_update_worker", None) and self._update_worker.isRunning():
             self._update_worker.wait(500)
         # Update settings with current window coordinates (ignore fullscreen geometry)

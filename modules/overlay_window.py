@@ -1,6 +1,7 @@
 import ctypes
 from ctypes import wintypes
 import os
+import random
 import sys
 import time
 import requests
@@ -8,7 +9,8 @@ from modules.qt_compat import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGraphicsDropShadowEffect, QFrame, Qt, QPoint, QTimer, Signal, QThread,
     QColor, QFont, QFontMetrics, QCursor, QSizeGrip, QSlider, QIcon,
-    QPainter, QPainterPath, QPen, QPixmap, QRectF, QRect, QSize, QSizePolicy
+    QPainter, QPainterPath, QPen, QPixmap, QRectF, QRect, QSize, QSizePolicy,
+    QUrl, QMediaPlayer, QAudioOutput, MULTIMEDIA_AVAILABLE
 )
 from modules.icon_factory import IconFactory
 try:
@@ -46,6 +48,8 @@ from modules.version import APP_VERSION
 from modules.i18n import tr
 from modules.karaoke_widgets import ModeDropdownButton, KaraokeLyricWidget, SplitTransitionStage, SongTitleOverlay
 from modules.audio_output_popup import ClickableAudioPill, AudioOutputPopup
+from modules.media_listener import MediaState
+from modules.playlist_manager import PlaylistStreamWorker
 
 
 class ThemedGlassFrame(QFrame):
@@ -428,9 +432,11 @@ class LyricFetchWorker(QThread):
 class LyricOverlayWindow(QWidget):
     request_settings = Signal()
     request_search = Signal()
+    request_playlist = Signal()
     request_exit = Signal()
     settings_autosave = Signal(dict)
     backdrop_updated = Signal(object, dict)
+    playlist_state_changed = Signal(dict)
 
     BORDER_MARGIN = 8  # Pixel margin for edge resize cursor detection
 
@@ -485,6 +491,30 @@ class LyricOverlayWindow(QWidget):
         self.lyric_fetch_worker = None
         self._old_fetch_workers = []
         self._active_track_identity = None
+
+        # Built-in YouTube Playlist player state (0ms synced master audio clock + video/lyrics!)
+        self._last_gsmtc_state = None
+        self._playlist_active = False
+        self._active_playlist = None
+        self._playlist_tracks = []
+        self._playlist_index = -1
+        self._playlist_shuffle = False
+        self._playlist_repeat = "all"  # "all" | "one" | "off"
+        self._pl_stream_req_id = 0
+        self._pl_stream_worker = None
+        self._old_pl_workers = []
+        self._pl_cached_video_url = ""
+        self._pl_cached_video_id = ""
+        self._pl_audio_player = None
+        self._pl_audio_output = None
+        if MULTIMEDIA_AVAILABLE:
+            self._pl_audio_player = QMediaPlayer(self)
+            self._pl_audio_output = QAudioOutput(self)
+            self._pl_audio_output.setVolume(1.0)
+            self._pl_audio_output.setMuted(False)
+            self._pl_audio_player.setAudioOutput(self._pl_audio_output)
+            self._pl_audio_player.mediaStatusChanged.connect(self._on_pl_audio_status_changed)
+            self._pl_audio_player.errorOccurred.connect(self._on_pl_audio_error)
 
         self.setup_window_flags()
         self.setup_ui()
@@ -548,6 +578,21 @@ class LyricOverlayWindow(QWidget):
         self._old_trans_workers.clear()
         if hasattr(self, "video_display") and self.video_display:
             self.video_display.stop_video(clear_artwork=True)
+        if getattr(self, "_pl_audio_player", None) is not None:
+            try:
+                self._pl_audio_player.stop()
+                self._pl_audio_player.setSource(QUrl())
+            except Exception:
+                pass
+        if getattr(self, "_pl_stream_worker", None) is not None:
+            self._pl_stream_worker.cancel()
+            self._pl_stream_worker.wait(250)
+            self._pl_stream_worker = None
+        for pw in list(getattr(self, "_old_pl_workers", [])):
+            pw.cancel()
+            pw.wait(150)
+        if hasattr(self, "_old_pl_workers"):
+            self._old_pl_workers.clear()
             for r in list(getattr(self.video_display, "_old_resolvers", [])):
                 r.cancel()
                 r.wait(200)
@@ -609,6 +654,10 @@ class LyricOverlayWindow(QWidget):
         self.btn_translate.setToolTip("Bật / Tắt dịch lời bài hát (hiện bản dịch bên dưới lời gốc)")
         self.btn_translate.clicked.connect(self.toggle_translation)
 
+        self.btn_playlist = ToolbarIconButton("playlist", "#cbd5e1", "#ffffff")
+        self.btn_playlist.setToolTip("Playlist YouTube — Thêm link playlist & phát nhạc trực tiếp")
+        self.btn_playlist.clicked.connect(self.request_playlist.emit)
+
         self.btn_search = ToolbarIconButton("search", "#cbd5e1", "#ffffff")
         self.btn_search.setToolTip("Tìm kiếm lời nhạc thủ công hoặc theo URL YouTube")
         self.btn_search.clicked.connect(self.request_search.emit)
@@ -646,6 +695,7 @@ class LyricOverlayWindow(QWidget):
         self.top_bar.addWidget(self.btn_zoom_out)
         self.top_bar.addWidget(self.btn_zoom_in)
         self.top_bar.addWidget(self.btn_translate)
+        self.top_bar.addWidget(self.btn_playlist)
         self.top_bar.addWidget(self.btn_search)
         self.top_bar.addWidget(self.btn_settings)
         self.top_bar.addWidget(self.btn_lock)
@@ -724,7 +774,7 @@ class LyricOverlayWindow(QWidget):
 
         # Right Video Pane (Mode 1 & Mode 3 Karaoke when Video is ON)
         self.video_display = RoundedVideoDisplay(self.container)
-        self.video_display.clicked.connect(lambda: self.media_listener.send_control("play_pause") if self.media_listener else None)
+        self.video_display.clicked.connect(self.toggle_play_pause)
         self.video_display.video_id_resolved.connect(self._on_video_id_resolved)
         self.video_display.intro_offset_resolved.connect(self._on_youtube_intro_offset_resolved)
         self.video_display.artwork_ready.connect(self._on_hd_artwork_ready)
@@ -771,7 +821,7 @@ class LyricOverlayWindow(QWidget):
         self.btn_play = QPushButton(" Phát/Dừng")
         self.btn_play.setIcon(IconFactory.create_icon("play_pause", "#ffffff"))
         self.btn_play.setToolTip("Phát hoặc Tạm dừng nhạc YouTube / Windows")
-        self.btn_play.clicked.connect(lambda: self.media_listener.send_control("play_pause") if self.media_listener else None)
+        self.btn_play.clicked.connect(self.toggle_play_pause)
 
         self.btn_next = QPushButton(" Câu Tiếp")
         self.btn_next.setIcon(IconFactory.create_icon("next", "#ffffff"))
@@ -1283,6 +1333,29 @@ class LyricOverlayWindow(QWidget):
         if artwork_only and self._artwork_priority >= 2:
             return
 
+        # Built-in YouTube Playlist mode: reuse already-resolved HLS video stream directly (zero duplicate yt-dlp!)
+        if self._playlist_active:
+            if wants_video and self._pl_cached_video_url and self._pl_cached_video_id == self.current_video_id:
+                live_pos = (
+                    (self._pl_audio_player.position() / 1000.0)
+                    if (self._pl_audio_player and self._pl_audio_player.position() > 0)
+                    else 0.0
+                )
+                is_pl = bool(
+                    self._pl_audio_player
+                    and self._pl_audio_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                )
+                self._current_video_req_key = self.video_display.load_direct_stream(
+                    req_token=str(self._track_gen),
+                    video_id=self.current_video_id,
+                    video_url=self._pl_cached_video_url,
+                    thumb_bytes=self.current_thumb_bytes,
+                    position_sec=live_pos,
+                    is_playing=is_pl,
+                    artwork_only=False,
+                )
+            return
+
         req_token = str(self._track_gen)
         if self.current_media_state and self.current_media_state.title:
             track_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
@@ -1596,6 +1669,8 @@ class LyricOverlayWindow(QWidget):
         if hasattr(self, "btn_zoom_out"):
             self.btn_zoom_out.setToolTip(tr(lang, "tip_zoom_out"))
             self.btn_zoom_in.setToolTip(tr(lang, "tip_zoom_in"))
+        if hasattr(self, "btn_playlist"):
+            self.btn_playlist.setToolTip(tr(lang, "tip_playlist"))
         if hasattr(self, "btn_search"):
             self.btn_search.setToolTip(tr(lang, "tip_search"))
             self.btn_settings.setToolTip(tr(lang, "tip_settings"))
@@ -2295,6 +2370,9 @@ class LyricOverlayWindow(QWidget):
     # ---------------------------------------------------------
     def on_media_updated(self, media_state):
         try:
+            self._last_gsmtc_state = media_state
+            if getattr(self, "_playlist_active", False):
+                return
             self._handle_media_updated(media_state)
         except Exception as e:
             print(f"[Overlay MediaUpdate Error] {e}")
@@ -2521,6 +2599,18 @@ class LyricOverlayWindow(QWidget):
             print(f"[Overlay Sync Error] {e}")
 
     def _update_lyric_display_inner(self):
+        # Built-in YouTube Playlist mode: lock MediaState directly onto the master QMediaPlayer audio clock (0ms drift!)
+        if self._playlist_active and self._pl_audio_player and self.current_media_state:
+            p_state = self._pl_audio_player.playbackState()
+            is_pl = (p_state == QMediaPlayer.PlaybackState.PlayingState)
+            pos_ms = self._pl_audio_player.position()
+            dur_ms = self._pl_audio_player.duration()
+            self.current_media_state.is_playing = is_pl
+            self.current_media_state.position = max(0.0, pos_ms / 1000.0)
+            self.current_media_state.captured_at = time.monotonic()
+            if dur_ms > 1000:
+                self.current_media_state.duration = dur_ms / 1000.0
+
         if not self.current_media_state:
             return
 
@@ -2614,9 +2704,42 @@ class LyricOverlayWindow(QWidget):
             self.btn_next.setText(tr(lang, "next_line"))
             self.btn_next_track.setText(tr(lang, "next_track"))
 
+    def toggle_play_pause(self):
+        """Toggles Play/Pause for the built-in YouTube Playlist player when active, or Windows GSMTC otherwise."""
+        if self._playlist_active and self._pl_audio_player:
+            if self._pl_audio_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._pl_audio_player.pause()
+                if self.current_media_state:
+                    self.current_media_state.is_playing = False
+            else:
+                self._pl_audio_player.play()
+                if self.current_media_state:
+                    self.current_media_state.is_playing = True
+            self.update_lyric_display()
+            return
+        if self.media_listener:
+            self.media_listener.send_control("play_pause")
+
     def seek_media_relative(self, delta_sec: float):
         """Seeks the active video / song backward or forward by delta_sec (e.g. -10s / +10s) instantaneously."""
         delta_sec = float(delta_sec)
+        if self._playlist_active and self._pl_audio_player:
+            curr_ms = self._pl_audio_player.position()
+            dur_ms = self._pl_audio_player.duration()
+            target_ms = max(0, int(round(curr_ms + delta_sec * 1000.0)))
+            if dur_ms > 1000:
+                target_ms = min(dur_ms - 500, target_ms)
+            self._pl_audio_player.setPosition(target_ms)
+            target_sec = target_ms / 1000.0
+            if self.current_media_state:
+                self.current_media_state.position = target_sec
+                self.current_media_state.created_at = time.time()
+                self.current_media_state.captured_at = time.monotonic()
+            if hasattr(self, "video_display") and self.video_display:
+                self.video_display.seek_immediate(target_sec)
+            self.update_lyric_display()
+            return
+
         if self.media_listener:
             self.media_listener.send_control("seek_relative", delta_sec)
 
@@ -2635,9 +2758,290 @@ class LyricOverlayWindow(QWidget):
             self.update_lyric_display()
 
     def skip_next_track(self):
-        """Skips immediately to the next video / song in YouTube, Spotify, Chrome, or Edge."""
+        """Skips immediately to the next track in the active YouTube Playlist, or in YouTube/Spotify/Chrome/Edge."""
+        if self._playlist_active and self._playlist_tracks:
+            self.play_next_playlist_track(manual=True)
+            return
         if self.media_listener:
             self.media_listener.send_control("next")
+
+    # ---------------------------------------------------------
+    # Built-in YouTube Playlist Playback Engine
+    # ---------------------------------------------------------
+    def _cleanup_old_pl_worker(self, w):
+        if w in self._old_pl_workers:
+            if w.isRunning():
+                QTimer.singleShot(600, lambda ww=w: self._cleanup_old_pl_worker(ww))
+                return
+            self._old_pl_workers.remove(w)
+
+    def _retire_pl_worker(self, w):
+        if w is None:
+            return
+        w.cancel()
+        self._old_pl_workers.append(w)
+        if w.isRunning():
+            w.finished.connect(lambda ww=w: QTimer.singleShot(600, lambda www=ww: self._cleanup_old_pl_worker(www)))
+        else:
+            QTimer.singleShot(600, lambda ww=w: self._cleanup_old_pl_worker(ww))
+
+    def get_playlist_state(self) -> dict:
+        track_title = ""
+        if 0 <= self._playlist_index < len(self._playlist_tracks):
+            track_title = self._playlist_tracks[self._playlist_index].get("title") or ""
+        return {
+            "active": self._playlist_active,
+            "playlist_id": self._active_playlist.get("id") if isinstance(self._active_playlist, dict) else None,
+            "index": self._playlist_index,
+            "total": len(self._playlist_tracks),
+            "track_title": track_title,
+            "shuffle": self._playlist_shuffle,
+            "repeat": self._playlist_repeat,
+        }
+
+    def _emit_playlist_state(self):
+        if hasattr(self, "btn_playlist"):
+            if self._playlist_active:
+                self.btn_playlist.set_icon_state("playlist", "#38bdf8", "#7dd3fc")
+            else:
+                self.btn_playlist.set_icon_state("playlist", "#cbd5e1", "#ffffff")
+        self.playlist_state_changed.emit(self.get_playlist_state())
+
+    def set_playlist_shuffle(self, enabled: bool):
+        self._playlist_shuffle = bool(enabled)
+        self._emit_playlist_state()
+
+    def set_playlist_repeat(self, mode: str):
+        if mode in ("all", "one", "off"):
+            self._playlist_repeat = mode
+        self._emit_playlist_state()
+
+    def play_playlist_track(self, playlist_dict: dict, track_index: int = 0):
+        """Starts playing the chosen track from a saved YouTube playlist directly inside LyricNow."""
+        if not isinstance(playlist_dict, dict):
+            return
+        tracks = playlist_dict.get("tracks") or []
+        if not tracks:
+            return
+        idx = max(0, min(int(track_index), len(tracks) - 1))
+        track = tracks[idx]
+        vid = str(track.get("video_id") or "").strip()
+        if not vid:
+            return
+
+        self._playlist_active = True
+        self._active_playlist = playlist_dict
+        self._playlist_tracks = list(tracks)
+        self._playlist_index = idx
+        self._pl_cached_video_url = ""
+        self._pl_cached_video_id = vid
+
+        title = str(track.get("title") or "YouTube Track").strip()
+        artist = str(track.get("artist") or playlist_dict.get("author") or "YouTube").strip()
+        dur = float(track.get("duration") or 0.0)
+
+        # Reset active track visuals, lyrics & audio player cleanly
+        self._track_gen += 1
+        self._active_track_identity = (title, artist)
+        self.current_video_id = vid
+        self._pending_yt_intro_sec = 0.0
+        self.current_lyrics = None
+        self.current_line_index = -99
+        self.settings["sync_offset"] = 0.0
+        self._reset_track_artwork(clear_display=True)
+
+        if self._pl_audio_player:
+            self._pl_audio_player.stop()
+            self._pl_audio_player.setSource(QUrl())
+
+        self.current_media_state = MediaState(
+            title=title,
+            artist=artist,
+            album=playlist_dict.get("title") or "YouTube Playlist",
+            is_playing=False,
+            position=0.0,
+            duration=dur,
+        )
+
+        pl_tag = f"[{idx + 1}/{len(tracks)}] "
+        info_text = f"{pl_tag}{title} - {artist}" if artist else f"{pl_tag}{title}"
+        self.lbl_song_info.setText(info_text)
+
+        loading_txt = tr(self._lang(), "fetching_lyrics")
+        self.lbl_prev2.setText("")
+        self.lbl_prev.setText("")
+        self.lbl_active.setText(loading_txt)
+        if hasattr(self, "karaoke_widget"):
+            self.karaoke_widget.set_static_text(loading_txt)
+        self.lbl_active_romaji.setText("")
+        self.lbl_active_romaji.setVisible(False)
+        self.lbl_active_trans.setText("")
+        self.lbl_active_trans.setVisible(False)
+        self.lbl_next.setText("")
+        self.lbl_next2.setText("")
+
+        # Start async lyrics fetch immediately in parallel with YouTube stream resolution!
+        self._dur_recheck_key = (title, int(round(dur / 5.0))) if dur > 30.0 else None
+        self._start_async_lyric_fetch(self._track_gen, title, artist, dur, is_recheck=False)
+
+        # Resolve audio + video HLS streams & HD artwork in ONE background yt-dlp worker
+        self._pl_stream_req_id += 1
+        req_id = self._pl_stream_req_id
+        if self._pl_stream_worker is not None:
+            old_w = self._pl_stream_worker
+            self._pl_stream_worker = None
+            try:
+                old_w.artwork_ready.disconnect()
+                old_w.intro_offset_ready.disconnect()
+                old_w.streams_ready.disconnect()
+                old_w.failed.disconnect()
+            except Exception:
+                pass
+            self._retire_pl_worker(old_w)
+
+        w = PlaylistStreamWorker(req_id, vid, want_video=True)
+        w.artwork_ready.connect(self._on_pl_artwork_ready)
+        w.intro_offset_ready.connect(self._on_pl_intro_ready)
+        w.streams_ready.connect(self._on_pl_streams_ready)
+        w.failed.connect(self._on_pl_stream_failed)
+        self._pl_stream_worker = w
+        w.start()
+        self._emit_playlist_state()
+
+    def _on_pl_artwork_ready(self, req_id: int, vid: str, img_bytes: bytes):
+        if req_id != self._pl_stream_req_id or not self._playlist_active or not img_bytes:
+            return
+        self.current_thumb_bytes = img_bytes
+        self._artwork_priority = 2
+        self._update_adaptive_theme_from_source(img_bytes)
+        if hasattr(self, "video_display") and self.video_display:
+            self.video_display.set_fallback_artwork(img_bytes)
+
+    def _on_pl_intro_ready(self, req_id: int, vid: str, intro_sec: float):
+        if req_id != self._pl_stream_req_id or not self._playlist_active or intro_sec < 3.0:
+            return
+        self._pending_yt_intro_sec = float(intro_sec)
+        self._maybe_apply_mv_intro_offset()
+
+    def _on_pl_streams_ready(self, req_id: int, info: dict):
+        if req_id != self._pl_stream_req_id or not self._playlist_active or not isinstance(info, dict):
+            return
+        vid = info.get("video_id") or self.current_video_id
+        audio_url = info.get("audio_url") or ""
+        video_url = info.get("video_url") or ""
+        thumb = info.get("thumb_bytes") or self.current_thumb_bytes
+        dur = float(info.get("duration") or 0.0)
+
+        self._pl_cached_video_id = vid
+        self._pl_cached_video_url = video_url
+
+        if self.current_media_state and dur > 10.0:
+            self.current_media_state.duration = dur
+
+        if self._pl_audio_player and audio_url:
+            self._pl_audio_player.setSource(QUrl(audio_url))
+            self._pl_audio_player.play()
+            if self.current_media_state:
+                self.current_media_state.is_playing = True
+                self.current_media_state.position = 0.0
+                self.current_media_state.captured_at = time.monotonic()
+
+        wants_video = (self.display_mode == 1) or (self.display_mode == 3 and self.karaoke_show_video)
+        if hasattr(self, "video_display") and self.video_display:
+            self._current_video_req_key = self.video_display.load_direct_stream(
+                req_token=str(self._track_gen),
+                video_id=vid,
+                video_url=video_url,
+                thumb_bytes=thumb,
+                position_sec=0.0,
+                is_playing=True,
+                artwork_only=(not wants_video),
+            )
+        self._maybe_apply_mv_intro_offset()
+
+    def _on_pl_stream_failed(self, req_id: int, err_msg: str):
+        if req_id != self._pl_stream_req_id or not self._playlist_active:
+            return
+        print(f"[PlaylistStream Error] {err_msg}")
+        if self.current_media_state:
+            self.lbl_song_info.setText(f"{self.current_media_state.title} ({tr(self._lang(), 'pl_stream_err')})")
+
+    def _on_pl_audio_status_changed(self, status):
+        if not self._playlist_active or not self._pl_audio_player:
+            return
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            if self._playlist_repeat == "one":
+                self._pl_audio_player.setPosition(0)
+                self._pl_audio_player.play()
+                if hasattr(self, "video_display") and self.video_display:
+                    self.video_display.seek_immediate(0.0)
+            else:
+                QTimer.singleShot(250, lambda: self.play_next_playlist_track(manual=False))
+
+    def _on_pl_audio_error(self, err, err_str):
+        print(f"[PlaylistAudio Error] {err}: {err_str}")
+
+    def play_prev_playlist_track(self):
+        if not self._playlist_active or not self._playlist_tracks:
+            return
+        # If more than 4s into track, restart current track first; otherwise go previous
+        if self._pl_audio_player and self._pl_audio_player.position() > 4000:
+            self._pl_audio_player.setPosition(0)
+            if hasattr(self, "video_display") and self.video_display:
+                self.video_display.seek_immediate(0.0)
+            return
+        n = len(self._playlist_tracks)
+        prev_idx = (self._playlist_index - 1) % n
+        self.play_playlist_track(self._active_playlist, prev_idx)
+
+    def play_next_playlist_track(self, manual: bool = True):
+        if not self._playlist_active or not self._playlist_tracks:
+            return
+        n = len(self._playlist_tracks)
+        if n <= 1:
+            if manual or self._playlist_repeat in ("all", "one"):
+                self.play_playlist_track(self._active_playlist, 0)
+            return
+        if self._playlist_shuffle:
+            choices = [i for i in range(n) if i != self._playlist_index]
+            nxt = random.choice(choices) if choices else 0
+            self.play_playlist_track(self._active_playlist, nxt)
+            return
+        nxt = self._playlist_index + 1
+        if nxt >= n:
+            if manual or self._playlist_repeat == "all":
+                nxt = 0
+            else:
+                return
+        self.play_playlist_track(self._active_playlist, nxt)
+
+    def stop_playlist_mode(self):
+        """Stops internal YouTube Playlist playback and immediately resumes Windows GSMTC media detection."""
+        if not self._playlist_active:
+            return
+        self._playlist_active = False
+        self._pl_stream_req_id += 1
+        self._pl_cached_video_url = ""
+        self._pl_cached_video_id = ""
+        if self._pl_stream_worker is not None:
+            old_w = self._pl_stream_worker
+            self._pl_stream_worker = None
+            try:
+                old_w.artwork_ready.disconnect()
+                old_w.intro_offset_ready.disconnect()
+                old_w.streams_ready.disconnect()
+                old_w.failed.disconnect()
+            except Exception:
+                pass
+            self._retire_pl_worker(old_w)
+        if self._pl_audio_player:
+            self._pl_audio_player.stop()
+            self._pl_audio_player.setSource(QUrl())
+        if hasattr(self, "video_display") and self.video_display:
+            self.video_display.stop_video(clear_artwork=True)
+        self._active_track_identity = None
+        self._emit_playlist_state()
+        self._handle_media_updated(self._last_gsmtc_state)
 
     def jump_to_prev_line(self):
         if not self.current_lyrics or not self.current_lyrics.get("lines"):
@@ -2818,6 +3222,7 @@ class LyricOverlayWindow(QWidget):
             self.btn_zoom_out.setVisible(False)
             self.btn_zoom_in.setVisible(False)
             self.btn_translate.setVisible(False)
+            self.btn_playlist.setVisible(False)
             self.btn_search.setVisible(False)
             self.btn_settings.setVisible(False)
             self.btn_seek_back.setVisible(False)
@@ -2840,6 +3245,7 @@ class LyricOverlayWindow(QWidget):
             self.btn_zoom_out.setVisible(True)
             self.btn_zoom_in.setVisible(True)
             self.btn_translate.setVisible(True)
+            self.btn_playlist.setVisible(True)
             self.btn_search.setVisible(True)
             self.btn_settings.setVisible(True)
             self.btn_seek_back.setVisible(True)

@@ -193,9 +193,9 @@ class VideoStreamResolver(QThread):
         try:
             import yt_dlp
             fmt = (
-                "18/best[ext=mp4][acodec!=none][vcodec!=none]/best[ext=mp4]"
+                "234/233/bestaudio[protocol^=m3u8]/18/best[ext=mp4][acodec!=none][vcodec!=none]/best[ext=mp4]"
                 if self.need_audio
-                else "bestvideo[ext=mp4][vcodec^=avc1][height<=480]/18/best[ext=mp4]/best"
+                else "231/230/229/bestvideo[protocol^=m3u8][vcodec^=avc1][height<=480]/bestvideo[ext=mp4][vcodec^=avc1][height<=480]/18/best[ext=mp4]/best"
             )
             ydl_opts = {
                 "quiet": True,
@@ -382,6 +382,46 @@ class RoundedVideoDisplay(QWidget):
         self.resolver.resolved.connect(self._on_stream_resolved)
         self.resolver.failed.connect(self._on_stream_failed)
         self.resolver.start()
+        return req_key
+
+    def load_direct_stream(self, req_token: str, video_id: str, video_url: str = "",
+                           thumb_bytes: bytes = None, position_sec: float = 0.0,
+                           is_playing: bool = True, artwork_only: bool = False):
+        """
+        Loads an already-resolved HLS/MP4 video stream directly (used by built-in YouTube Playlist
+        mode so audio & video resolve in ONE yt-dlp call without duplicating network work!).
+        """
+        req_key = f"{req_token}|{video_id or ''}|pl"
+        self.stop_video(clear_artwork=False)
+        self.current_req_key = req_key
+        if video_id:
+            self.current_video_id = video_id
+        self._artwork_only_mode = artwork_only
+        self.pending_seek_sec = max(0.0, float(position_sec or 0.0))
+        self.pending_playing = bool(is_playing)
+        self.is_stream_loaded = False
+        self._emitted_frame_artwork = False
+        self._frame_check_count = 0
+        self.current_frame_img = QImage()
+
+        if thumb_bytes:
+            self._has_hd_artwork = True
+            self.set_fallback_artwork(thumb_bytes)
+
+        if video_id and video_url:
+            self._cached_streams[video_id] = video_url
+            if len(self._cached_streams) > 12:
+                self._cached_streams.pop(next(iter(self._cached_streams)))
+
+        if artwork_only or not MULTIMEDIA_AVAILABLE or not self.player or not video_url:
+            self.status_text = ""
+            self.update()
+            return req_key
+
+        self.status_text = tr(self._app_lang, "video_buffering")
+        self.player.setSource(QUrl(video_url))
+        self.player.play()
+        self.update()
         return req_key
 
     def _on_video_id_found(self, req_key: str, vid: str):

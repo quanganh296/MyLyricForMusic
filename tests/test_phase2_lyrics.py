@@ -356,6 +356,62 @@ class TestGenerationIdDebounceAndUI(unittest.TestCase):
         kw.set_playback_time(11.0)
         kw.grab()  # Exercises word-level paintEvent without crash
 
+    def test_inflight_fetch_not_cancelled_by_oembed_or_ytdlp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        try:
+            cache = LyricsCache(tmpdir.name)
+            provider = LyricsProvider(cache)
+            settings = {
+                "font_family": "Segoe UI",
+                "font_size": 22,
+                "bg_opacity": 0.75,
+                "display_mode": 1,
+                "app_lang": "vi",
+                "enable_translation": False,
+                "enable_romanization": False,
+                "sync_offset": 0.0,
+                "lyric_lookahead_ms": 120,
+                "device_offsets_ms": {},
+                "track_offsets": {},
+            }
+            win = LyricOverlayWindow(settings, media_listener=None, lyrics_provider=provider)
+            win._trigger_track_media_load = lambda: None
+            started_fetches = []
+            win._start_async_lyric_fetch = lambda *a, **kw: started_fetches.append((a, kw))
+            try:
+                ms_live = MediaState(
+                    title="gái tây gốc Việt | Nicole Nguyễn ft Tommy Tèo, Billy100 | OFFICIAL MV - Grammy Music",
+                    artist="Grammy Music",
+                    is_playing=True,
+                    position=25.0,
+                    duration=250.0,
+                )
+                win._handle_media_updated(ms_live)
+                self.assertTrue(win._is_lyric_fetch_inflight())
+
+                # oEmbed & yt-dlp metadata arriving while initial fetch/debounce is active must NOT spawn competing fetch
+                win._on_youtube_original_title_resolved(
+                    win._current_video_req_key or "",
+                    "dTZGuJACBWg",
+                    "gái tây gốc Việt | Nicole Nguyễn ft Tommy Tèo, Billy100 | OFFICIAL MV",
+                    "Grammy Music Vietnam",
+                )
+                win._on_ytdlp_track_metadata_resolved(
+                    win._current_video_req_key or "",
+                    "dTZGuJACBWg",
+                    {"track": "gái tây gốc Việt", "artist": "Nicole Nguyễn", "album": ""},
+                )
+                self.assertEqual(len(started_fetches), 0)
+
+                # Even if a recheck callback arrives while current_lyrics is None, it must populate state cleanly
+                win._track_debounce_timer.stop()
+                win._on_lyrics_fetched(win._track_gen, ms_live.title, ms_live.artist, 250.0, True, None)
+                self.assertIsNotNone(win.current_lyrics)
+            finally:
+                win.close()
+        finally:
+            tmpdir.cleanup()
+
     def test_all_8_languages_have_phase2_keys_and_zero_emojis(self):
         required = (
             "lbl_global_hotkeys", "chk_global_hotkeys", "btn_wrong_lyrics", "tip_wrong_lyrics",

@@ -182,6 +182,15 @@ class TestPhase3WidgetsAndOverlay(unittest.TestCase):
             self.assertTrue(win.btn_seek_back.isVisible())
             self.assertTrue(win.btn_seek_fwd.isVisible())
 
+            # Clicking '...' button passes a real QPoint (never Qt's clicked bool!) into QMenu.exec
+            from unittest.mock import patch
+            from modules.qt_compat import QMenu, QPoint
+            exec_args = []
+            with patch.object(QMenu, "exec", lambda _m, pos=None: exec_args.append(pos)):
+                win.btn_more.click()
+            self.assertEqual(len(exec_args), 1)
+            self.assertIsInstance(exec_args[0], QPoint)
+
             # Idle timeout hides controls again
             win._on_hover_idle_timeout()
             win.set_controls_visible(False, animate=False)

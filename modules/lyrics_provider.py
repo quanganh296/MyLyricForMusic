@@ -1840,7 +1840,7 @@ class LyricsProvider:
             sd = float(d_item.get("source_duration") or 0.0)
             return abs(sd - duration) if sd > 30.0 else 9999.0
 
-        def _search_best_lrclib():
+        def _search_best_lrclib(max_queries: int = 4):
             nonlocal plain_fallback
             best_lrc = None
             best_lrc_art = False
@@ -1880,7 +1880,7 @@ class LyricsProvider:
             if best_lrc and best_lrc_art and (duration <= 30.0 or best_lrc_diff <= 5.0):
                 return best_lrc
 
-            for cand in candidates:
+            for cand in candidates[:max(1, int(max_queries))]:
                 res, pf = self._fetch_lrclib_search(
                     cand,
                     req_title=title,
@@ -1954,7 +1954,8 @@ class LyricsProvider:
         else:
             zing_weak_fallback = None
             zing_dur_mismatch_fallback = None
-            for cand in candidates:
+            zing_max_fast_diff = 15.0 if parsed.is_mv else 6.0
+            for cand in candidates[:3]:
                 z_res = self._fetch_zingmp3_search(
                     cand,
                     req_title=title,
@@ -1967,9 +1968,12 @@ class LyricsProvider:
                     is_art = bool(z_res.get("_artist_matched", False))
                     z_diff = _dur_diff(z_res)
                     if is_art:
-                        if duration > 30.0 and z_diff > 6.0 and z_diff < 9000.0:
+                        if duration > 30.0 and z_diff > zing_max_fast_diff and z_diff < 9000.0:
                             if zing_dur_mismatch_fallback is None or z_diff < _dur_diff(zing_dur_mismatch_fallback):
                                 zing_dur_mismatch_fallback = z_res
+                            # Already found a strong artist-matched ZingMP3 hit; no need to re-query identical song 3 more times!
+                            if float(z_res.get("confidence", 0.0)) >= 0.65:
+                                break
                         else:
                             data = z_res
                             break
@@ -1977,7 +1981,7 @@ class LyricsProvider:
                         zing_weak_fallback = z_res
 
             if not data:
-                lrc_res = _search_best_lrclib()
+                lrc_res = _search_best_lrclib(max_queries=1 if zing_dur_mismatch_fallback else 3)
                 if lrc_res:
                     if zing_dur_mismatch_fallback:
                         if _dur_diff(lrc_res) + 3.0 < _dur_diff(zing_dur_mismatch_fallback):

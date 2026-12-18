@@ -130,9 +130,11 @@ class OutlinedLyricLabel(QLabel):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.setFont(self.font())
 
-        flags = int(self.alignment())
+        al = self.alignment()
+        flags = int(al.value) if hasattr(al, "value") else int(al)
         if self.wordWrap():
-            flags |= int(Qt.TextFlag.TextWordWrap)
+            ww = Qt.TextFlag.TextWordWrap
+            flags |= int(ww.value) if hasattr(ww, "value") else int(ww)
 
         rect = self.contentsRect()
         if self._outline_alpha > 0:
@@ -142,6 +144,8 @@ class OutlinedLyricLabel(QLabel):
                 painter.drawText(rect.translated(dx, dy), flags, txt)
 
         fg = self.palette().color(self.foregroundRole())
+        if not fg.isValid() or fg.alpha() == 0:
+            fg = QColor("#ffffff")
         painter.setPen(fg)
         painter.drawText(rect, flags, txt)
         painter.end()

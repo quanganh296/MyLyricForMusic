@@ -985,7 +985,7 @@ class LyricOverlayWindow(QWidget):
 
         self.btn_more = ToolbarIconButton("ellipsis", "#cbd5e1", "#ffffff")
         self.btn_more.setToolTip(tr(self._lang(), "menu_more_tip"))
-        self.btn_more.clicked.connect(self._open_more_menu)
+        self.btn_more.clicked.connect(lambda _checked=False: self._open_more_menu())
 
         self.top_bar.addWidget(self.btn_wrong_lyrics)
         self.top_bar.addWidget(self.btn_settings)
@@ -1774,6 +1774,12 @@ class LyricOverlayWindow(QWidget):
                         self.current_lyrics["user_sync_offset"] = True
                     self.update_lyric_display()
 
+    def _is_lyric_fetch_inflight(self) -> bool:
+        return bool(
+            (hasattr(self, "_track_debounce_timer") and self._track_debounce_timer.isActive())
+            or (self.lyric_fetch_worker is not None and self.lyric_fetch_worker.isRunning())
+        )
+
     def _on_youtube_original_title_resolved(self, req_key: str, vid: str, orig_title: str, orig_author: str):
         """
         Receives the true untranslated YouTube video title from oEmbed (defeating YouTube's English
@@ -1785,7 +1791,9 @@ class LyricOverlayWindow(QWidget):
             return
         self._resolved_orig_title = orig_title.strip()
         self._resolved_orig_artist = (orig_author or "").strip()
-        self._maybe_retry_lyrics_with_orig_title()
+        # Never interrupt a running initial fetch; _on_lyrics_fetched will call this if initial fetch fails!
+        if not (self._is_lyric_fetch_inflight() and self.current_lyrics is None):
+            self._maybe_retry_lyrics_with_orig_title()
 
     def _on_ytdlp_track_metadata_resolved(self, req_key: str, vid: str, meta: dict):
         """Captures structured track/artist/album metadata from yt-dlp and retries low-confidence lyrics once."""
@@ -1802,16 +1810,27 @@ class LyricOverlayWindow(QWidget):
                     ytdlp_meta=self._resolved_ytdlp_meta,
                 )
             )
-        if getattr(self, "_ytdlp_meta_retried_gen", -1) == self._track_gen:
+        # Never cancel an in-flight initial lyric fetch; wait for _on_lyrics_fetched to retry if needed!
+        if self._is_lyric_fetch_inflight() and self.current_lyrics is None:
             return
+        self._maybe_retry_lyrics_with_ytdlp_meta(video_id=vid or self.current_video_id or "")
+
+    def _maybe_retry_lyrics_with_ytdlp_meta(self, video_id: str = "") -> bool:
+        meta = getattr(self, "_resolved_ytdlp_meta", None)
+        if not isinstance(meta, dict) or not (meta.get("track") or meta.get("artist")):
+            return False
+        if getattr(self, "_ytdlp_meta_retried_gen", -1) == self._track_gen:
+            return False
+        if self._is_lyric_fetch_inflight():
+            return False
         if self.current_lyrics:
             src_str = str(self.current_lyrics.get("source") or "")
             if self.current_lyrics.get("pinned") or ("Manual" in src_str) or ("Custom" in src_str):
-                return
+                return False
             if self.current_lyrics.get("has_real_timestamps") and float(self.current_lyrics.get("confidence", 0.0)) >= 0.72:
-                return
+                return False
         if not self.current_media_state:
-            return
+            return False
         self._ytdlp_meta_retried_gen = self._track_gen
         cur_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
         print(f"[Overlay] Retrying lyrics using yt-dlp structured metadata: {meta}")
@@ -1820,31 +1839,46 @@ class LyricOverlayWindow(QWidget):
             self.current_media_state.title,
             self.current_media_state.artist,
             cur_dur,
-            is_recheck=True,
-            video_id=vid or self.current_video_id or "",
-            ytdlp_meta=self._resolved_ytdlp_meta,
+            is_recheck=(self.current_lyrics is not None),
+            video_id=video_id or self.current_video_id or "",
+            ytdlp_meta=meta,
         )
+        return True
 
-    def _maybe_retry_lyrics_with_orig_title(self):
+    def _maybe_retry_lyrics_with_orig_title(self) -> bool:
         """Retries lyric search using YouTube's true untranslated title when auto-translated title yielded no lyrics."""
         orig_t = (getattr(self, "_resolved_orig_title", "") or "").strip()
         if not orig_t or not self.current_media_state:
-            return
+            return False
         if getattr(self, "_orig_title_retried_gen", -1) == self._track_gen:
-            return
+            return False
+        if self._is_lyric_fetch_inflight():
+            return False
         cur_t = (self.current_media_state.title or "").strip()
+        orig_a = (getattr(self, "_resolved_orig_artist", "") or self.current_media_state.artist or "").strip()
         if orig_t.lower() == cur_t.lower():
-            return
+            return False
+        # Skip redundant retry if parsed core song title is already identical (e.g. only trailing '- Label' differed)
+        p_orig = parse_track_metadata(orig_t, orig_a)
+        p_cur = parse_track_metadata(cur_t, self.current_media_state.artist or "")
+        if p_orig.title and p_cur.title and p_orig.title.strip().lower() == p_cur.title.strip().lower():
+            return False
         # Skip if user manually applied custom lyrics or we already have synced lyrics!
         if self.current_lyrics:
             src_str = str(self.current_lyrics.get("source") or "")
             if ("Manual" in src_str) or ("Custom" in src_str) or self.current_lyrics.get("has_real_timestamps"):
-                return
+                return False
         self._orig_title_retried_gen = self._track_gen
-        orig_a = (getattr(self, "_resolved_orig_artist", "") or self.current_media_state.artist or "").strip()
         cur_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
         print(f"[Overlay] Retrying lyrics with original untranslated YouTube title: '{orig_t}' (was '{cur_t}')")
-        self._start_async_lyric_fetch(self._track_gen, orig_t, orig_a, cur_dur, is_recheck=True)
+        self._start_async_lyric_fetch(
+            self._track_gen,
+            orig_t,
+            orig_a,
+            cur_dur,
+            is_recheck=(self.current_lyrics is not None),
+        )
+        return True
 
     def _on_youtube_intro_offset_resolved(self, req_key: str, vid: str, intro_sec: float):
         """Stores SponsorBlock non-music MV intro length and aligns studio-timed lyrics cleanly."""
@@ -2994,7 +3028,9 @@ class LyricOverlayWindow(QWidget):
     def _on_lyrics_fetched(self, gen: int, req_title: str, req_artist: str, req_dur: float, is_recheck: bool, lyrics_data):
         if not self._gen_tracker.accept_result(gen) or gen != self._track_gen:
             return
-        if is_recheck:
+        # Never swallow a result silently when no lyrics have been populated yet (prevents stuck 'Fetching...'!)
+        effective_recheck = bool(is_recheck and self.current_lyrics is not None)
+        if effective_recheck:
             if not lyrics_data or (not lyrics_data.get("lines") and not lyrics_data.get("candidates")):
                 return
             if self.current_lyrics:
@@ -3028,7 +3064,7 @@ class LyricOverlayWindow(QWidget):
                 eff_off = self._sanitize_sync_offset(lyrics_data.get("sync_offset"))
             self.settings["sync_offset"] = eff_off
             self._last_applied_sync_offset = eff_off
-        elif not is_recheck:
+        elif not effective_recheck:
             self.settings["sync_offset"] = 0.0
             self._last_applied_sync_offset = 0.0
             self._set_wrong_lyrics_alert(True)
@@ -3051,8 +3087,12 @@ class LyricOverlayWindow(QWidget):
         self._maybe_apply_mv_intro_offset()
         self.update_lyric_display()
         self._trigger_translation_if_needed()
-        if (not lyrics_data or is_uncertain or not lyrics_data.get("has_real_timestamps")) and not is_recheck:
-            self._maybe_retry_lyrics_with_orig_title()
+        # If initial lookup failed, was uncertain, or had low confidence, try deferred oEmbed/yt-dlp metadata once
+        low_conf = bool(lyrics_data and float(lyrics_data.get("confidence", 1.0)) < 0.72)
+        if not effective_recheck and (not lyrics_data or is_uncertain or not lyrics_data.get("has_real_timestamps") or low_conf):
+            retried = self._maybe_retry_lyrics_with_orig_title()
+            if not retried:
+                self._maybe_retry_lyrics_with_ytdlp_meta(video_id=self.current_video_id or "")
 
     # ---------------------------------------------------------
     # Media & Lyrics Sync
@@ -4079,13 +4119,13 @@ class LyricOverlayWindow(QWidget):
                 disp_a = orig_a or self.current_media_state.artist
                 clean_disp = format_clean_display_title(orig_t, disp_a, ytdlp_meta=self._resolved_ytdlp_meta)
                 self.lbl_song_info.setText(f"{pl_tag}{clean_disp}")
-                # Force lyric re-fetch with the true untranslated title & structured yt-dlp metadata!
-                if not (self.current_lyrics and self.current_lyrics.get("has_real_timestamps")):
+                # Retry lyric fetch with untranslated title ONLY if not already running an initial lookup
+                if not (self.current_lyrics and self.current_lyrics.get("has_real_timestamps")) and not self._is_lyric_fetch_inflight():
                     self._orig_title_retried_gen = self._track_gen
                     eff_dur = dur if dur > 10.0 else float(self.current_media_state.duration or 0.0)
                     self._start_async_lyric_fetch(
                         self._track_gen, orig_t, disp_a, eff_dur,
-                        is_recheck=True, video_id=vid or "", ytdlp_meta=self._resolved_ytdlp_meta
+                        is_recheck=(self.current_lyrics is not None), video_id=vid or "", ytdlp_meta=self._resolved_ytdlp_meta
                     )
 
         if self.current_media_state and dur > 10.0:
@@ -4501,10 +4541,10 @@ class LyricOverlayWindow(QWidget):
         act_trans.triggered.connect(self.toggle_translation)
 
         act_zin = menu.addAction(IconFactory.create_icon("zoom_in", "#e2e8f0", 14), tr(lang, "menu_zoom_in"))
-        act_zin.triggered.connect(lambda: self.zoom_lyrics(2))
+        act_zin.triggered.connect(lambda _c=False: self.zoom_lyrics(2))
 
         act_zout = menu.addAction(IconFactory.create_icon("zoom_out", "#e2e8f0", 14), tr(lang, "menu_zoom_out"))
-        act_zout.triggered.connect(lambda: self.zoom_lyrics(-2))
+        act_zout.triggered.connect(lambda _c=False: self.zoom_lyrics(-2))
 
         menu.addSeparator()
 
@@ -4542,17 +4582,17 @@ class LyricOverlayWindow(QWidget):
             act_fs = menu.addAction(IconFactory.create_icon("eye", "#e2e8f0", 14), tr(lang, "menu_fullscreen"))
             act_fs.setCheckable(True)
             act_fs.setChecked(self.is_fullscreen)
-            act_fs.triggered.connect(lambda: self.toggle_fullscreen())
+            act_fs.triggered.connect(lambda _c=False: self.toggle_fullscreen())
 
         menu.addSeparator()
 
         act_tray = menu.addAction(IconFactory.create_icon("tray", "#cbd5e1", 14), tr(lang, "menu_to_tray"))
-        act_tray.triggered.connect(self.hide)
+        act_tray.triggered.connect(lambda _c=False: self.hide())
 
         act_exit = menu.addAction(IconFactory.create_icon("close", "#f43f5e", 14), tr(lang, "menu_exit"))
-        act_exit.triggered.connect(self.request_exit.emit)
+        act_exit.triggered.connect(lambda _c=False: self.request_exit.emit())
 
-        if global_pos is None:
+        if not isinstance(global_pos, QPoint):
             global_pos = self.btn_more.mapToGlobal(QPoint(0, self.btn_more.height() + 4))
 
         self._more_menu_open = True

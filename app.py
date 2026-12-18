@@ -361,11 +361,14 @@ class LyricOverlayApp:
                 self._active_modal = None
 
     def toggle_overlay_visibility(self):
-        if self.overlay.isVisible():
+        if self.overlay.isVisible() and not self.overlay.isMinimized():
             self.overlay.hide()
         else:
             self.overlay._hidden_by_fullscreen = False
-            self.overlay.show()
+            if self.overlay.isMinimized():
+                self.overlay.showNormal()
+            else:
+                self.overlay.show()
             self.overlay.raise_()
             self.overlay.activateWindow()
 

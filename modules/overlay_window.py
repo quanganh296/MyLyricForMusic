@@ -17,9 +17,9 @@ from modules.qt_compat import (
 )
 from modules.icon_factory import IconFactory
 try:
-    from PyQt6.QtCore import QAbstractNativeEventFilter
+    from PyQt6.QtCore import QAbstractNativeEventFilter, QEvent
 except ImportError:
-    from PySide6.QtCore import QAbstractNativeEventFilter
+    from PySide6.QtCore import QAbstractNativeEventFilter, QEvent
 
 
 _WM_ENTERSIZEMOVE = 0x0231
@@ -419,6 +419,21 @@ class RoundVolumeSlider(QSlider):
             return
         super().mouseMoveEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
+        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        if self._dock_mode != "off":
+            self.set_dock_mode("off", save=True)
+            event.accept()
+            return
+        if event.position().toPoint().y() <= 44:
+            self.toggle_fullscreen()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setSliderDown(False)
@@ -504,6 +519,21 @@ class WindowCaptionButton(QPushButton):
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
+        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        if self._dock_mode != "off":
+            self.set_dock_mode("off", save=True)
+            event.accept()
+            return
+        if event.position().toPoint().y() <= 44:
+            self.toggle_fullscreen()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._pressed = False
@@ -618,6 +648,21 @@ class ToolbarIconButton(QPushButton):
             self._pressed = True
             self._refresh_icon()
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
+        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        if self._dock_mode != "off":
+            self.set_dock_mode("off", save=True)
+            event.accept()
+            return
+        if event.position().toPoint().y() <= 44:
+            self.toggle_fullscreen()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._pressed = False
@@ -942,11 +987,13 @@ class LyricOverlayWindow(QWidget):
         # ---------------------------------------------------------
         # 1. Decluttered Top Bar (Hover-Reveal by Default!)
         #    Left: Segmented [Lyric | Karaoke | Video]
-        #    Right: Settings, Pin/Lock (Ghost), Overflow Menu "..."
+        #    Right: [Zoom -/+ in Mode 2], Settings, Pin/Lock, "...", | Min, Max/Restore, Close
         # ---------------------------------------------------------
         self.top_bar_widget = QWidget(self.container)
         self.top_bar_widget.setMouseTracking(True)
+        self.top_bar_widget.setFixedHeight(28)
         tb_sp = self.top_bar_widget.sizePolicy()
+        tb_sp.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
         tb_sp.setRetainSizeWhenHidden(True)
         self.top_bar_widget.setSizePolicy(tb_sp)
         self._top_opacity = QGraphicsOpacityEffect(self.top_bar_widget)
@@ -957,7 +1004,7 @@ class LyricOverlayWindow(QWidget):
 
         self.top_bar = QHBoxLayout(self.top_bar_widget)
         self.top_bar.setContentsMargins(0, 0, 0, 0)
-        self.top_bar.setSpacing(4)
+        self.top_bar.setSpacing(3)
 
         # Left: Segmented Mode Switcher (Lyric | Karaoke | Video)
         self.seg_mode = SegmentedModeSwitch(self.top_bar_widget)
@@ -975,22 +1022,61 @@ class LyricOverlayWindow(QWidget):
         self.btn_wrong_lyrics.clicked.connect(self.open_wrong_lyrics_picker)
         self.btn_wrong_lyrics.setVisible(False)
 
-        self.btn_settings = ToolbarIconButton("settings", "#cbd5e1", "#ffffff")
+        # Compact-tab Zoom Out / Zoom In icons (shown in Mode 2 when width permits; also in "..." & Ctrl+Scroll)
+        self.btn_zoom_out = ToolbarIconButton("zoom_out", "#cbd5e1", "#ffffff", parent=self.top_bar_widget)
+        self.btn_zoom_out.setFixedSize(26, 26)
+        self.btn_zoom_out.setToolTip(tr(self._lang(), "tip_zoom_out"))
+        self.btn_zoom_out.clicked.connect(lambda _checked=False: self.zoom_lyrics(-2))
+
+        self.btn_zoom_in = ToolbarIconButton("zoom_in", "#cbd5e1", "#ffffff", parent=self.top_bar_widget)
+        self.btn_zoom_in.setFixedSize(26, 26)
+        self.btn_zoom_in.setToolTip(tr(self._lang(), "tip_zoom_in"))
+        self.btn_zoom_in.clicked.connect(lambda _checked=False: self.zoom_lyrics(2))
+
+        self.btn_settings = ToolbarIconButton("settings", "#cbd5e1", "#ffffff", parent=self.top_bar_widget)
+        self.btn_settings.setFixedSize(26, 26)
         self.btn_settings.setToolTip(tr(self._lang(), "tip_settings"))
         self.btn_settings.clicked.connect(self.request_settings.emit)
 
-        self.btn_lock = ToolbarIconButton("unlock", "#cbd5e1", "#ffffff")
+        self.btn_lock = ToolbarIconButton("unlock", "#cbd5e1", "#ffffff", parent=self.top_bar_widget)
+        self.btn_lock.setFixedSize(26, 26)
         self.btn_lock.setToolTip(tr(self._lang(), "tip_lock"))
         self.btn_lock.clicked.connect(self.toggle_lock)
 
-        self.btn_more = ToolbarIconButton("ellipsis", "#cbd5e1", "#ffffff")
+        self.btn_more = ToolbarIconButton("ellipsis", "#cbd5e1", "#ffffff", parent=self.top_bar_widget)
+        self.btn_more.setFixedSize(26, 26)
         self.btn_more.setToolTip(tr(self._lang(), "menu_more_tip"))
         self.btn_more.clicked.connect(lambda _checked=False: self._open_more_menu())
 
+        self.cap_sep = QFrame(self.top_bar_widget)
+        self.cap_sep.setFixedSize(1, 14)
+        self.cap_sep.setStyleSheet("background-color: rgba(255, 255, 255, 0.20); border: none;")
+
+        self.btn_minimize = WindowCaptionButton("minimize", self.top_bar_widget)
+        self.btn_minimize.setFixedSize(30, 26)
+        self.btn_minimize.setToolTip(tr(self._lang(), "tip_minimize"))
+        self.btn_minimize.clicked.connect(lambda _checked=False: self.showMinimized())
+
+        self.btn_fullscreen = WindowCaptionButton("maximize", self.top_bar_widget)
+        self.btn_fullscreen.setFixedSize(30, 26)
+        self.btn_fullscreen.setToolTip(tr(self._lang(), "tip_fullscreen"))
+        self.btn_fullscreen.clicked.connect(lambda _checked=False: self.toggle_fullscreen())
+
+        self.btn_close = WindowCaptionButton("close", self.top_bar_widget)
+        self.btn_close.setFixedSize(30, 26)
+        self.btn_close.setToolTip(tr(self._lang(), "tip_close"))
+        self.btn_close.clicked.connect(lambda _checked=False: self.request_exit.emit())
+
         self.top_bar.addWidget(self.btn_wrong_lyrics)
+        self.top_bar.addWidget(self.btn_zoom_out)
+        self.top_bar.addWidget(self.btn_zoom_in)
         self.top_bar.addWidget(self.btn_settings)
         self.top_bar.addWidget(self.btn_lock)
         self.top_bar.addWidget(self.btn_more)
+        self.top_bar.addWidget(self.cap_sep)
+        self.top_bar.addWidget(self.btn_minimize)
+        self.top_bar.addWidget(self.btn_fullscreen)
+        self.top_bar.addWidget(self.btn_close)
         layout.addWidget(self.top_bar_widget)
 
         # ---------------------------------------------------------
@@ -1252,6 +1338,59 @@ class LyricOverlayWindow(QWidget):
         self.seek_bar.seek_requested.connect(self.seek_media_absolute)
         layout.addWidget(self.seek_bar)
 
+        # Floating Hover-Reveal Controls for Pill / Dock shrunk tab (~48px):
+        # [Zoom -] [Zoom +] [...] | [Minimize] [Expand/Restore] [Close]
+        self.dock_controls_widget = QWidget(self.container)
+        self.dock_controls_widget.setObjectName("DockControlsStrip")
+        self.dock_controls_widget.setMouseTracking(True)
+        dock_ctrl_lay = QHBoxLayout(self.dock_controls_widget)
+        dock_ctrl_lay.setContentsMargins(4, 2, 4, 2)
+        dock_ctrl_lay.setSpacing(2)
+
+        self.btn_dock_zoom_out = ToolbarIconButton("zoom_out", "#cbd5e1", "#ffffff", icon_size=12, parent=self.dock_controls_widget)
+        self.btn_dock_zoom_out.setFixedSize(24, 24)
+        self.btn_dock_zoom_out.setToolTip(tr(self._lang(), "tip_zoom_out"))
+        self.btn_dock_zoom_out.clicked.connect(lambda _checked=False: self.zoom_lyrics(-2))
+
+        self.btn_dock_zoom_in = ToolbarIconButton("zoom_in", "#cbd5e1", "#ffffff", icon_size=12, parent=self.dock_controls_widget)
+        self.btn_dock_zoom_in.setFixedSize(24, 24)
+        self.btn_dock_zoom_in.setToolTip(tr(self._lang(), "tip_zoom_in"))
+        self.btn_dock_zoom_in.clicked.connect(lambda _checked=False: self.zoom_lyrics(2))
+
+        self.btn_dock_more = ToolbarIconButton("ellipsis", "#cbd5e1", "#ffffff", icon_size=12, parent=self.dock_controls_widget)
+        self.btn_dock_more.setFixedSize(24, 24)
+        self.btn_dock_more.setToolTip(tr(self._lang(), "menu_more_tip"))
+        self.btn_dock_more.clicked.connect(lambda _checked=False: self._open_more_menu(self._dock_more_menu_pos()))
+
+        self.dock_cap_sep = QFrame(self.dock_controls_widget)
+        self.dock_cap_sep.setFixedSize(1, 14)
+        self.dock_cap_sep.setStyleSheet("background-color: rgba(255, 255, 255, 0.22); border: none;")
+
+        self.btn_dock_minimize = WindowCaptionButton("minimize", self.dock_controls_widget)
+        self.btn_dock_minimize.setFixedSize(26, 24)
+        self.btn_dock_minimize.setToolTip(tr(self._lang(), "tip_minimize"))
+        self.btn_dock_minimize.clicked.connect(lambda _checked=False: self.showMinimized())
+
+        self.btn_dock_restore = WindowCaptionButton("maximize", self.dock_controls_widget)
+        self.btn_dock_restore.setFixedSize(26, 24)
+        self.btn_dock_restore.setToolTip(tr(self._lang(), "tip_compact"))
+        self.btn_dock_restore.clicked.connect(lambda _checked=False: self.set_dock_mode("off", save=True))
+
+        self.btn_dock_close = WindowCaptionButton("close", self.dock_controls_widget)
+        self.btn_dock_close.setFixedSize(26, 24)
+        self.btn_dock_close.setToolTip(tr(self._lang(), "tip_close"))
+        self.btn_dock_close.clicked.connect(lambda _checked=False: self.request_exit.emit())
+
+        dock_ctrl_lay.addWidget(self.btn_dock_zoom_out)
+        dock_ctrl_lay.addWidget(self.btn_dock_zoom_in)
+        dock_ctrl_lay.addWidget(self.btn_dock_more)
+        dock_ctrl_lay.addWidget(self.dock_cap_sep)
+        dock_ctrl_lay.addWidget(self.btn_dock_minimize)
+        dock_ctrl_lay.addWidget(self.btn_dock_restore)
+        dock_ctrl_lay.addWidget(self.btn_dock_close)
+        self.dock_controls_widget.setVisible(False)
+        self.dock_controls_widget.raise_()
+
         self.outer_layout.addWidget(self.container)
 
     # ---------------------------------------------------------
@@ -1459,11 +1598,7 @@ class LyricOverlayWindow(QWidget):
         prev_title_rect = QRect(self.lbl_song_info.geometry()) if hasattr(self, "lbl_song_info") else QRect()
         prev_has_video = (self.display_mode == 1) or (self.display_mode == 3 and self.karaoke_show_video)
 
-        # Exit fullscreen before switching to Mode 2 (Modes 1 & 3 both support fullscreen)
-        if self.is_fullscreen and mode == 2:
-            self.toggle_fullscreen(force_exit=True)
-
-        # Persist outgoing mode dimensions
+        # Persist outgoing mode dimensions (skip when fullscreen so windowed geometry stays intact)
         if self.display_mode == 1:
             if not self.is_fullscreen:
                 self.settings["mode1_w"] = self.width()
@@ -1473,7 +1608,7 @@ class LyricOverlayWindow(QWidget):
                 self.settings["mode3_w"] = self.width()
                 self.settings["mode3_h"] = self.height()
         else:
-            if not self.is_compact:
+            if not self.is_compact and not self.is_fullscreen:
                 self.settings["win_w"] = self.width()
                 self.settings["win_h"] = self.height()
 
@@ -1524,9 +1659,7 @@ class LyricOverlayWindow(QWidget):
         painter.end()
 
     def toggle_fullscreen(self, force_exit: bool = False):
-        """Toggle fullscreen in Mode 1 & Mode 3 using exact screen geometry (prevents Windows DWM/Qt6 ghosting)."""
-        if self.display_mode not in (1, 3) and not force_exit:
-            return
+        """Toggle fullscreen/maximize across all 3 modes (Video, Lyric compact tab, Karaoke) using exact screen geometry."""
         if self._dock_mode != "off" and not force_exit:
             self.set_dock_mode("off", save=False)
 
@@ -1553,6 +1686,12 @@ class LyricOverlayWindow(QWidget):
             if self.normal_mode1_geom:
                 self.setGeometry(self.normal_mode1_geom)
 
+        if hasattr(self, "btn_fullscreen"):
+            self.btn_fullscreen.set_kind("restore" if self.is_fullscreen else "maximize")
+            self.btn_fullscreen.setToolTip(
+                tr(self._lang(), "tip_exit_fullscreen" if self.is_fullscreen else "tip_fullscreen")
+            )
+
         # Re-apply settings to switch opacity (1.0 in fullscreen vs bg_opacity when restored), acrylic & font scale
         self.apply_settings(self.settings)
 
@@ -1578,7 +1717,7 @@ class LyricOverlayWindow(QWidget):
             self.toggle_fullscreen(force_exit=True)
             event.accept()
             return
-        if event.key() == Qt.Key.Key_F11 and self.display_mode in (1, 3):
+        if event.key() == Qt.Key.Key_F11:
             self.toggle_fullscreen()
             event.accept()
             return
@@ -1635,13 +1774,14 @@ class LyricOverlayWindow(QWidget):
                     target_h = max(140, int(self.settings.get("win_h", 220)))
                     self.setMinimumSize(280, 68)
                     self.video_display.stop_video(clear_artwork=False)
-                    if resize_window:
+                    if resize_window and not self.is_fullscreen:
                         self.resize(target_w, target_h)
             finally:
                 self._suppress_resize_save = False
         else:
             self.video_display.stop_video(clear_artwork=False)
 
+        self._update_top_bar_responsiveness()
         self._trigger_track_media_load()
 
         # Refresh lyric line visibility, text & floating overlay positions
@@ -1983,7 +2123,7 @@ class LyricOverlayWindow(QWidget):
         self._update_adaptive_theme_from_source(img_bytes)
 
     def zoom_lyrics(self, delta_px: int):
-        """Mode 2 Zoom In / Zoom Out: scales font size and proportionally adjusts window dimensions."""
+        """Zoom In / Zoom Out across Mode 1/2/3 AND Pill/Dock mode, scaling font & compact window dimensions."""
         curr_size = int(self.settings.get("font_size", 22))
         new_size = max(12, min(54, curr_size + delta_px))
         if new_size == curr_size:
@@ -1991,8 +2131,20 @@ class LyricOverlayWindow(QWidget):
 
         self.settings["font_size"] = new_size
 
-        # Proportionally scale window when in Mode 2 (and not locked/compact)
-        if self.display_mode == 2 and not self.is_locked and not self.is_compact:
+        if self._dock_mode != "off" and not self.is_locked:
+            # In Pill/Dock mode, widen/narrow the pill symmetrically while keeping its compact ~48px height
+            screen = self.screen() or QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 720)
+            old_w = self.width()
+            new_w = max(320, min(avail.width() - 16, old_w + (delta_px * 22)))
+            new_x = max(avail.x(), min(avail.x() + avail.width() - new_w, self.x() - (new_w - old_w) // 2))
+            self._suppress_resize_save = True
+            try:
+                self.setGeometry(new_x, self.y(), new_w, self.height())
+            finally:
+                self._suppress_resize_save = False
+        elif self.display_mode == 2 and not self.is_locked and not self.is_compact and not self.is_fullscreen:
+            # Proportionally scale window when in Mode 2 (and not locked/fullscreen)
             scale_w = self.width() + (delta_px * 18)
             scale_h = self.height() + (delta_px * 8)
             new_w = max(320, min(1400, scale_w))
@@ -2199,10 +2351,26 @@ class LyricOverlayWindow(QWidget):
         if hasattr(self, "btn_wrong_lyrics"):
             self.btn_wrong_lyrics.setText(tr(lang, "btn_wrong_lyrics"))
             self.btn_wrong_lyrics.setToolTip(tr(lang, "tip_wrong_lyrics"))
+        if hasattr(self, "btn_zoom_out"):
+            self.btn_zoom_out.setToolTip(tr(lang, "tip_zoom_out"))
+            self.btn_zoom_in.setToolTip(tr(lang, "tip_zoom_in"))
         if hasattr(self, "btn_settings"):
             self.btn_settings.setToolTip(tr(lang, "tip_settings"))
             self.btn_lock.setToolTip(tr(lang, "tip_locked" if self.is_locked else "tip_lock"))
             self.btn_more.setToolTip(tr(lang, "menu_more_tip"))
+        if hasattr(self, "btn_minimize"):
+            self.btn_minimize.setToolTip(tr(lang, "tip_minimize"))
+            self.btn_fullscreen.setToolTip(
+                tr(lang, "tip_exit_fullscreen" if self.is_fullscreen else "tip_fullscreen")
+            )
+            self.btn_close.setToolTip(tr(lang, "tip_close"))
+        if hasattr(self, "btn_dock_restore"):
+            self.btn_dock_zoom_out.setToolTip(tr(lang, "tip_zoom_out"))
+            self.btn_dock_zoom_in.setToolTip(tr(lang, "tip_zoom_in"))
+            self.btn_dock_more.setToolTip(tr(lang, "menu_more_tip"))
+            self.btn_dock_minimize.setToolTip(tr(lang, "tip_minimize"))
+            self.btn_dock_restore.setToolTip(tr(lang, "tip_compact"))
+            self.btn_dock_close.setToolTip(tr(lang, "tip_close"))
         if hasattr(self, "audio_chip"):
             self._refresh_audio_chip_tooltip(self._active_device_name)
         # Update idle placeholders if no track is playing yet
@@ -2238,8 +2406,8 @@ class LyricOverlayWindow(QWidget):
         align_mode = int(settings.get("align_mode", 0))
         line_mode = int(settings.get("line_mode", 1))
 
-        # Set Window Opacity: 100% solid (1.0) in Mode 1/3 Fullscreen, automatic bg_opacity when windowed!
-        if self.display_mode in (1, 3) and self.is_fullscreen:
+        # Set Window Opacity: 100% solid (1.0) in Fullscreen (all 3 modes), automatic bg_opacity when windowed!
+        if self.is_fullscreen:
             self.setWindowOpacity(1.0)
         else:
             self.setWindowOpacity(max(0.15, bg_opacity))
@@ -2293,10 +2461,11 @@ class LyricOverlayWindow(QWidget):
             self.lbl_next.setVisible(line_mode >= 1)
             self.lbl_next2.setVisible(False)
 
-            container_bg = "transparent" if has_blur else f"rgba(15, 23, 42, {bg_opacity:.2f})"
-            container_border = "none" if has_blur else "1px solid rgba(255, 255, 255, 0.15)"
-            container_radius = "14px"
-            active_font_size = font_size
+            bg_alpha = 1.0 if self.is_fullscreen else bg_opacity
+            container_bg = "transparent" if has_blur else f"rgba(15, 23, 42, {bg_alpha:.2f})"
+            container_border = "none" if (has_blur or self.is_fullscreen) else "1px solid rgba(255, 255, 255, 0.15)"
+            container_radius = "0px" if self.is_fullscreen else "14px"
+            active_font_size = max(24, font_size + 10) if self.is_fullscreen else font_size
 
         if not getattr(self.split_stage, "_animating", False):
             for lbl in [
@@ -2311,7 +2480,7 @@ class LyricOverlayWindow(QWidget):
         families = [font_family, "Yu Gothic UI", "Meiryo UI", "Malgun Gothic", "Microsoft YaHei UI", "Leelawadee UI", "Segoe UI"]
         romaji_font_size = max(12, active_font_size - 3)
         trans_font_size = max(14, active_font_size - 1)
-        trans_gap_top = 16 if (is_stage_mode and self.is_fullscreen) else 10
+        trans_gap_top = 16 if self.is_fullscreen else 10
 
         self._base_active_font_size = active_font_size
         self._active_color_hi = color_hi
@@ -2324,7 +2493,7 @@ class LyricOverlayWindow(QWidget):
         if hasattr(self, "seek_bar"):
             self.seek_bar.set_accent(accent_hex)
         if hasattr(self, "lbl_song_info") and hasattr(self.lbl_song_info, "set_theme"):
-            self.lbl_song_info.set_theme(accent_hex, 15 if (is_stage_mode and self.is_fullscreen) else 13)
+            self.lbl_song_info.set_theme(accent_hex, 15 if self.is_fullscreen else 13)
         if hasattr(self, "karaoke_widget"):
             self.karaoke_widget.set_style(families, active_font_size, color_hi)
             if not getattr(self.split_stage, "_animating", False):
@@ -2515,6 +2684,11 @@ class LyricOverlayWindow(QWidget):
                 background-color: rgba(245, 158, 11, 0.38);
                 color: #ffffff;
             }}
+            #DockControlsStrip {{
+                background-color: rgba(15, 23, 42, 0.88);
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                border-radius: 9px;
+            }}
             QSizeGrip {{
                 width: 14px;
                 height: 14px;
@@ -2630,14 +2804,18 @@ class LyricOverlayWindow(QWidget):
         # Measure true available lyrics area (with safe fallback before first showEvent)
         lw = self.lyrics_widget.width()
         lh = self.lyrics_widget.height()
-        if lw <= 120:
-            is_full_w = (self.display_mode == 2) or (self.display_mode == 3 and not self.karaoke_show_video)
-            lw = (self.width() - 56) if is_full_w else max(260, (self.width() - 72) * 12 // 21)
-        if lh <= 60:
-            lh = max(84, self.height() - 108)
-        m = self.lyrics_box.contentsMargins()
-        avail_w = max(200, lw - m.left() - m.right() - 10)
-        avail_h = max(62, lh - m.top() - m.bottom() - 4)
+        if self._dock_mode != "off":
+            avail_w = max(200, self.width() - 40)
+            avail_h = max(32, self.height() - 10)
+        else:
+            if lw <= 120:
+                is_full_w = (self.display_mode == 2) or (self.display_mode == 3 and not self.karaoke_show_video)
+                lw = (self.width() - 56) if is_full_w else max(260, (self.width() - 72) * 12 // 21)
+            if lh <= 60:
+                lh = max(84, self.height() - 108)
+            m = self.lyrics_box.contentsMargins()
+            avail_w = max(200, lw - m.left() - m.right() - 10)
+            avail_h = max(62, lh - m.top() - m.bottom() - 4)
 
         orig_text = self.lbl_active.text() or ""
         rm_vis = (not self.lbl_active_romaji.isHidden()) and bool(self.lbl_active_romaji.text())
@@ -2657,7 +2835,7 @@ class LyricOverlayWindow(QWidget):
                 sh = fm_sub.boundingRect(QRect(0, 0, avail_w, 2000), Qt.TextFlag.TextWordWrap, slbl.text()).height()
                 reserved_h += sh + 6
 
-        is_fs_m1 = (self.display_mode in (1, 3) and self.is_fullscreen)
+        is_fs_m1 = self.is_fullscreen
         chosen = None
 
         for scale in (1.0, 0.92, 0.85, 0.78, 0.72, 0.66, 0.60, 0.54):
@@ -3406,7 +3584,7 @@ class LyricOverlayWindow(QWidget):
         """
         if not hasattr(self, "sync_timer") or self.sync_timer is None:
             return
-        if getattr(self, "_in_size_move", False) or not self.isVisible():
+        if getattr(self, "_in_size_move", False) or not self.isVisible() or self.isMinimized():
             self.sync_timer.stop()
             if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
                 self.vol_sync_timer.stop()
@@ -4412,6 +4590,59 @@ class LyricOverlayWindow(QWidget):
     # Phase 3 UX: Hover-Reveal, Overflow Menu, Pill/Dock, Presets,
     # Real DWM Acrylic Blur & Auto-Hide on Other Fullscreen Apps
     # ---------------------------------------------------------
+    def _update_top_bar_responsiveness(self):
+        """Shows Zoom -/+ in Mode 2 and gracefully folds secondary icons when window is very narrow."""
+        if not hasattr(self, "btn_zoom_out") or self._dock_mode != "off":
+            return
+        w = self.width()
+        is_m2 = (self.display_mode == 2)
+        show_zoom = is_m2 and (w >= 430)
+        self.btn_zoom_out.setVisible(show_zoom)
+        self.btn_zoom_in.setVisible(show_zoom)
+        show_aux = (w >= (485 if is_m2 else 390))
+        self.btn_settings.setVisible(show_aux)
+        self.btn_lock.setVisible(show_aux)
+
+    def _dock_more_menu_pos(self) -> QPoint:
+        if hasattr(self, "btn_dock_more"):
+            return self.btn_dock_more.mapToGlobal(QPoint(0, self.btn_dock_more.height() + 4))
+        return self.mapToGlobal(QPoint(self.width() - 120, self.height()))
+
+    def _position_dock_controls(self):
+        """Positions floating mini caption & zoom strip at the right edge of the ~48px Pill/Dock bar."""
+        if not hasattr(self, "dock_controls_widget"):
+            return
+        if self._dock_mode == "off":
+            self.dock_controls_widget.setVisible(False)
+            return
+        show_zoom = self.width() >= 380
+        self.btn_dock_zoom_out.setVisible(show_zoom)
+        self.btn_dock_zoom_in.setVisible(show_zoom)
+        self.dock_controls_widget.adjustSize()
+        cw = self.container.width()
+        ch = self.container.height()
+        dw = self.dock_controls_widget.width()
+        dh = self.dock_controls_widget.height()
+        if cw > 20 and ch > 20:
+            x = max(6, cw - dw - 8)
+            y = max(2, (ch - dh) // 2)
+            self.dock_controls_widget.move(x, y)
+            self.dock_controls_widget.raise_()
+
+    def _set_dock_controls_visible(self, visible: bool):
+        if not hasattr(self, "dock_controls_widget"):
+            return
+        if self._dock_mode == "off":
+            self.dock_controls_widget.setVisible(False)
+            return
+        want = bool(visible) or bool(self.settings.get("always_show_controls", False)) or self._more_menu_open
+        if want:
+            self._position_dock_controls()
+            self.dock_controls_widget.setVisible(True)
+            self.dock_controls_widget.raise_()
+        else:
+            self.dock_controls_widget.setVisible(False)
+
     def _update_seek_buttons_visibility(self):
         if not hasattr(self, "btn_seek_back") or not hasattr(self, "btn_seek_fwd"):
             return
@@ -4437,6 +4668,7 @@ class LyricOverlayWindow(QWidget):
             self._bot_fade_anim.stop()
             self.top_bar_widget.setVisible(False)
             self.bottom_bar_widget.setVisible(False)
+            self._set_dock_controls_visible(visible)
             self._position_karaoke_video_btn()
             return
 
@@ -4501,6 +4733,9 @@ class LyricOverlayWindow(QWidget):
         if self._more_menu_open or (self._audio_popup is not None and self._audio_popup.isVisible()):
             return
         self._is_hovered = False
+        if self._dock_mode != "off":
+            self._set_dock_controls_visible(False)
+            return
         self.set_controls_visible(False, animate=True)
 
     def _open_more_menu(self, global_pos: Optional[QPoint] = None):
@@ -4578,7 +4813,7 @@ class LyricOverlayWindow(QWidget):
             act_p.setChecked(cur_preset == p_key)
             act_p.triggered.connect(lambda checked=False, pn=p_key: self.apply_preset(pn))
 
-        if self.display_mode in (1, 3) and self._dock_mode == "off":
+        if self._dock_mode == "off":
             act_fs = menu.addAction(IconFactory.create_icon("eye", "#e2e8f0", 14), tr(lang, "menu_fullscreen"))
             act_fs.setCheckable(True)
             act_fs.setChecked(self.is_fullscreen)
@@ -4594,6 +4829,18 @@ class LyricOverlayWindow(QWidget):
 
         if not isinstance(global_pos, QPoint):
             global_pos = self.btn_more.mapToGlobal(QPoint(0, self.btn_more.height() + 4))
+
+        # Keep overflow menu cleanly inside monitor bounds (especially when opened from bottom Pill/Dock!)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            mh = menu.sizeHint().height()
+            mw = menu.sizeHint().width()
+            gx = max(avail.left() + 4, min(global_pos.x(), avail.right() - mw - 4))
+            gy = global_pos.y()
+            if gy + mh > avail.bottom() - 4:
+                gy = max(avail.top() + 4, global_pos.y() - mh - 32)
+            global_pos = QPoint(gx, gy)
 
         self._more_menu_open = True
         self._hover_hide_timer.stop()
@@ -4658,11 +4905,14 @@ class LyricOverlayWindow(QWidget):
             self._apply_win_acrylic()
             self._update_render_timer_state()
             self._fit_active_lyric_fonts()
+            self._set_dock_controls_visible(bool(self.settings.get("always_show_controls", False)) or self._is_hovered)
+            QTimer.singleShot(0, self._position_dock_controls)
             self.update()
         else:
             was_docked = (self._dock_mode != "off")
             self._dock_mode = "off"
             self.settings["dock_mode"] = "off"
+            self._set_dock_controls_visible(False)
 
             self.outer_layout.setContentsMargins(10, 10, 10, 10)
             self._container_layout.setContentsMargins(14, 8, 14, 4)
@@ -4766,13 +5016,16 @@ class LyricOverlayWindow(QWidget):
         if self._dock_mode == "off":
             self.set_controls_visible(True, animate=True)
             self._bump_hover_timer(2000)
+        else:
+            self._set_dock_controls_visible(True)
+            self._bump_hover_timer(2200)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._is_hovered = False
         self._update_seek_buttons_visibility()
-        if self._dock_mode == "off" and not bool(self.settings.get("always_show_controls", False)):
-            self._bump_hover_timer(1500)
+        if not bool(self.settings.get("always_show_controls", False)):
+            self._bump_hover_timer(1500 if self._dock_mode == "off" else 1200)
         super().leaveEvent(event)
 
     def contextMenuEvent(self, event):
@@ -4857,17 +5110,51 @@ class LyricOverlayWindow(QWidget):
         return None
 
     def mouseMoveEvent(self, event):
-        if self._dock_mode == "off" and not self.is_locked:
+        if not self.is_locked:
             self._is_hovered = True
-            if not self._controls_visible:
-                self.set_controls_visible(True, animate=True)
-            self._bump_hover_timer(2000)
+            if self._dock_mode == "off":
+                if not self._controls_visible:
+                    self.set_controls_visible(True, animate=True)
+                self._bump_hover_timer(2000)
+            else:
+                self._set_dock_controls_visible(True)
+                self._bump_hover_timer(2200)
 
-        if self.is_locked or self.is_fullscreen or self._dock_mode != "off":
+        if self.is_locked or self.is_fullscreen:
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
 
         pos = event.position().toPoint()
+
+        # Pill/Dock mode supports horizontal left/right edge resizing while keeping ~48px pill height!
+        if self._dock_mode != "off":
+            if event.buttons() == Qt.MouseButton.LeftButton and self.active_edge in ("left", "right"):
+                global_pos = event.globalPosition().toPoint()
+                delta = global_pos - self.press_global_pos
+                geom = self.press_geom
+                screen = self.screen() or QApplication.primaryScreen()
+                avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 720)
+                min_w = 320
+                max_w = max(460, avail.width() - 16)
+                new_x, new_w = geom.x(), geom.width()
+                if self.active_edge == "right":
+                    new_w = max(min_w, min(max_w, geom.width() + delta.x()))
+                elif self.active_edge == "left":
+                    w_cand = max(min_w, min(max_w, geom.width() - delta.x()))
+                    new_x = geom.x() + (geom.width() - w_cand)
+                    new_w = w_cand
+                self._suppress_resize_save = True
+                try:
+                    self.setGeometry(new_x, geom.y(), new_w, geom.height())
+                finally:
+                    self._suppress_resize_save = False
+                event.accept()
+                return
+
+            dock_edge = "left" if pos.x() <= self.BORDER_MARGIN else ("right" if pos.x() >= self.width() - self.BORDER_MARGIN else None)
+            self.setCursor(Qt.CursorShape.SizeHorCursor if dock_edge else Qt.CursorShape.ArrowCursor)
+            return
+
         edge = self._get_edge_at(pos)
 
         if event.buttons() == Qt.MouseButton.LeftButton and self.active_edge:
@@ -4932,13 +5219,29 @@ class LyricOverlayWindow(QWidget):
         return mapping.get(edge)
 
     def mousePressEvent(self, event):
-        if self._dock_mode == "off" and not self.is_locked:
+        if not self.is_locked:
             self._is_hovered = True
-            if not self._controls_visible:
-                self.set_controls_visible(True, animate=True)
-            self._bump_hover_timer(2000)
+            if self._dock_mode == "off":
+                if not self._controls_visible:
+                    self.set_controls_visible(True, animate=True)
+                self._bump_hover_timer(2000)
+            else:
+                self._set_dock_controls_visible(True)
+                self._bump_hover_timer(2200)
 
-        if self.is_locked or self.is_fullscreen or self._dock_mode != "off":
+        if self.is_locked or self.is_fullscreen:
+            return
+
+        if self._dock_mode != "off":
+            if event.button() == Qt.MouseButton.LeftButton:
+                pos = event.position().toPoint()
+                dock_edge = "left" if pos.x() <= self.BORDER_MARGIN else ("right" if pos.x() >= self.width() - self.BORDER_MARGIN else None)
+                if dock_edge:
+                    self._begin_move_resize_lock()
+                    self.active_edge = dock_edge
+                    self.press_geom = self.geometry()
+                    self.press_global_pos = event.globalPosition().toPoint()
+                    event.accept()
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
@@ -5037,6 +5340,23 @@ class LyricOverlayWindow(QWidget):
             self.settings["win_y"] = self.y()
             self._save_current_monitor_geometry()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            minimized = self.isMinimized()
+            self._update_render_timer_state()
+            if minimized:
+                if hasattr(self, "video_display") and self.video_display:
+                    self.video_display.stop_video(clear_artwork=False)
+                self.visibility_changed.emit(False)
+            elif self.isVisible():
+                self._apply_win_acrylic()
+                self.visibility_changed.emit(True)
+                if self._dock_mode == "off" and (self.display_mode == 1 or (self.display_mode == 3 and self.karaoke_show_video)):
+                    QTimer.singleShot(50, self._trigger_track_media_load)
+                QTimer.singleShot(0, self._update_top_bar_responsiveness)
+                QTimer.singleShot(0, self._position_dock_controls)
+
     def hideEvent(self, event):
         super().hideEvent(event)
         # Drop timers & video decoding to zero while hidden/minimized to tray or hidden behind fullscreen app
@@ -5069,6 +5389,8 @@ class LyricOverlayWindow(QWidget):
         QTimer.singleShot(0, self.sync_system_volume)
         QTimer.singleShot(0, self._fit_active_lyric_fonts)
         QTimer.singleShot(0, self._position_karaoke_video_btn)
+        QTimer.singleShot(0, self._update_top_bar_responsiveness)
+        QTimer.singleShot(0, self._position_dock_controls)
         QTimer.singleShot(0, lambda: self._update_song_title_position(animate=False))
         QTimer.singleShot(0, self._position_offset_toast)
         QTimer.singleShot(0, self._position_debug_hud)
@@ -5087,6 +5409,8 @@ class LyricOverlayWindow(QWidget):
                 self.settings["win_h"] = self.height()
             self._save_current_monitor_geometry()
         self._position_karaoke_video_btn()
+        self._update_top_bar_responsiveness()
+        self._position_dock_controls()
         self._update_bottom_bar_labels()
         self._position_offset_toast()
         self._position_debug_hud()
@@ -5096,6 +5420,21 @@ class LyricOverlayWindow(QWidget):
             has_sub = bool(self.lbl_active_trans.text() or self.lbl_active_romaji.text()) and not self.is_compact and bool(self.settings.get("enable_translation", True))
             self._sync_surrounding_lines_visibility(has_foreign_sub=has_sub)
             self._fit_active_lyric_fonts()
+
+    def mouseDoubleClickEvent(self, event):
+        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
+        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        if self._dock_mode != "off":
+            self.set_dock_mode("off", save=True)
+            event.accept()
+            return
+        if event.position().toPoint().y() <= 44:
+            self.toggle_fullscreen()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
         self.active_edge = None

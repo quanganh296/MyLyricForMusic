@@ -338,6 +338,107 @@ class TestPhase3WidgetsAndOverlay(unittest.TestCase):
             self.app.processEvents()
             self.assertEqual(win._dock_mode, "off")
             self.assertGreaterEqual(win.height(), 140)
+            self.assertFalse(win.dock_controls_widget.isVisible())
+        finally:
+            win.close()
+
+    def test_caption_buttons_beside_more_and_compact_zoom_maximize(self):
+        from unittest.mock import patch
+        from modules.qt_compat import QMenu, QPoint
+
+        win = LyricOverlayWindow(
+            self._make_settings(display_mode=2, win_w=680, win_h=220, always_show_controls=True),
+            _DummyListener(),
+            _DummyProvider(),
+        )
+        win.show()
+        self.app.processEvents()
+        try:
+            # Verify Minimize, Maximize/Restore, Close sit right beside '...' inside top_bar_widget
+            ordered_widgets = [win.top_bar.itemAt(i).widget() for i in range(win.top_bar.count()) if win.top_bar.itemAt(i).widget() is not None]
+            idx_more = ordered_widgets.index(win.btn_more)
+            idx_min = ordered_widgets.index(win.btn_minimize)
+            idx_fs = ordered_widgets.index(win.btn_fullscreen)
+            idx_close = ordered_widgets.index(win.btn_close)
+            self.assertLess(idx_more, idx_min)
+            self.assertEqual(idx_fs, idx_min + 1)
+            self.assertEqual(idx_close, idx_fs + 1)
+
+            self.assertTrue(win.btn_minimize.isVisible())
+            self.assertTrue(win.btn_fullscreen.isVisible())
+            self.assertTrue(win.btn_close.isVisible())
+            self.assertTrue(win.btn_zoom_out.isVisible())
+            self.assertTrue(win.btn_zoom_in.isVisible())
+
+            # Close button emits request_exit
+            exits = []
+            win.request_exit.connect(lambda: exits.append(True))
+            win.btn_close.click()
+            self.assertEqual(len(exits), 1)
+
+            # Mode 2 Zoom In / Zoom Out buttons adjust font_size & window dimensions
+            orig_font = int(win.settings["font_size"])
+            orig_w = win.width()
+            win.btn_zoom_in.click()
+            self.app.processEvents()
+            self.assertEqual(win.settings["font_size"], orig_font + 2)
+            self.assertGreater(win.width(), orig_w)
+
+            win.btn_zoom_out.click()
+            self.app.processEvents()
+            self.assertEqual(win.settings["font_size"], orig_font)
+
+            # Maximize / Restore works directly in Mode 2 (Lyric compact tab)
+            pre_fs_w, pre_fs_h = win.width(), win.height()
+            win.btn_fullscreen.click()
+            self.app.processEvents()
+            self.assertTrue(win.is_fullscreen)
+            self.assertEqual(win.btn_fullscreen._kind, "restore")
+            self.assertAlmostEqual(win.windowOpacity(), 1.0, places=2)
+
+            win.btn_fullscreen.click()
+            self.app.processEvents()
+            self.assertFalse(win.is_fullscreen)
+            self.assertEqual(win.btn_fullscreen._kind, "maximize")
+            self.assertEqual(win.width(), pre_fs_w)
+            self.assertEqual(win.height(), pre_fs_h)
+
+            # Pill/Dock mode: hover reveals mini caption+zoom strip, zoom works, restore returns to normal
+            win.set_dock_mode("top", save=False)
+            self.app.processEvents()
+            self.assertTrue(win.dock_controls_widget.isVisible())
+            self.assertTrue(win.btn_dock_minimize.isVisible())
+            self.assertTrue(win.btn_dock_restore.isVisible())
+            self.assertTrue(win.btn_dock_close.isVisible())
+            self.assertTrue(win.btn_dock_zoom_in.isVisible())
+            self.assertTrue(win.btn_dock_zoom_out.isVisible())
+
+            dock_w_before = win.width()
+            dock_font_before = int(win.settings["font_size"])
+            win.btn_dock_zoom_in.click()
+            self.app.processEvents()
+            self.assertEqual(win.settings["font_size"], dock_font_before + 2)
+            self.assertGreaterEqual(win.width(), dock_w_before)
+            self.assertLessEqual(win.height(), 52)
+
+            win.btn_dock_zoom_out.click()
+            self.app.processEvents()
+            self.assertEqual(win.settings["font_size"], dock_font_before)
+            self.assertLessEqual(win.height(), 52)
+
+            # Clicking '...' inside Pill/Dock opens QMenu with a valid QPoint
+            dock_exec_args = []
+            with patch.object(QMenu, "exec", lambda _m, pos=None: dock_exec_args.append(pos)):
+                win.btn_dock_more.click()
+            self.assertEqual(len(dock_exec_args), 1)
+            self.assertIsInstance(dock_exec_args[0], QPoint)
+
+            # Clicking Expand/Restore on Pill/Dock returns to full/normal window
+            win.btn_dock_restore.click()
+            self.app.processEvents()
+            self.assertEqual(win._dock_mode, "off")
+            self.assertFalse(win.dock_controls_widget.isVisible())
+            self.assertGreaterEqual(win.height(), 140)
         finally:
             win.close()
 

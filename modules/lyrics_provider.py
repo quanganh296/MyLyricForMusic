@@ -10,6 +10,11 @@ try:
 except Exception:
     _rf_fuzz = None
 
+try:
+    from difflib import SequenceMatcher as _SequenceMatcher
+except Exception:
+    _SequenceMatcher = None
+
 
 CONFIDENCE_THRESHOLD = 0.52
 
@@ -94,8 +99,38 @@ def normalize_unicode_text(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _pure_python_similarity(na: str, nb: str) -> float:
+    """Zero-dependency fallback similarity (0..100) using character-bigram Dice + token overlap."""
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 100.0
+    if len(na) == 1 or len(nb) == 1:
+        return 100.0 if (na in nb or nb in na) else 0.0
+
+    bg_a = [na[i:i + 2] for i in range(len(na) - 1)]
+    bg_b = [nb[i:i + 2] for i in range(len(nb) - 1)]
+    counts_b: Dict[str, int] = {}
+    for g in bg_b:
+        counts_b[g] = counts_b.get(g, 0) + 1
+    inter = 0
+    for g in bg_a:
+        c = counts_b.get(g, 0)
+        if c > 0:
+            inter += 1
+            counts_b[g] = c - 1
+    dice = (2.0 * inter / max(1, len(bg_a) + len(bg_b))) * 100.0
+
+    ta = set(na.split())
+    tb = set(nb.split())
+    if ta and tb:
+        tok_sim = (len(ta & tb) / max(1, min(len(ta), len(tb)))) * 100.0
+        return round(0.60 * dice + 0.40 * tok_sim, 2)
+    return round(dice, 2)
+
+
 def fuzzy_text_similarity(a: str, b: str) -> float:
-    """Computes Unicode-normalized fuzzy similarity (0..100) using rapidfuzz."""
+    """Computes Unicode-normalized fuzzy similarity (0..100) using rapidfuzz with safe stdlib/pure fallbacks."""
     na = normalize_unicode_text(a)
     nb = normalize_unicode_text(b)
     if not na or not nb:
@@ -106,8 +141,9 @@ def fuzzy_text_similarity(a: str, b: str) -> float:
         r_full = float(_rf_fuzz.ratio(na, nb))
         r_tset = float(_rf_fuzz.token_set_ratio(na, nb))
         return round(0.55 * r_full + 0.45 * r_tset, 2)
-    from difflib import SequenceMatcher
-    return round(SequenceMatcher(None, na, nb).ratio() * 100.0, 2)
+    if _SequenceMatcher is not None:
+        return round(_SequenceMatcher(None, na, nb).ratio() * 100.0, 2)
+    return _pure_python_similarity(na, nb)
 
 
 _LABEL_CHANNEL_RE = re.compile(

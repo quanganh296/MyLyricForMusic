@@ -112,6 +112,15 @@ class TestTitleParserAndUnicode(unittest.TestCase):
         matched_false, _, _ = prov._check_artist_match("Some Song - IU", "IU", "Some Song", "Genius Band")
         self.assertFalse(matched_false)
 
+        # Pure-Python zero-dependency fallback never fails even if both rapidfuzz & difflib are missing
+        import modules.lyrics_provider as lp_mod
+        with patch.object(lp_mod, "_rf_fuzz", None), patch.object(lp_mod, "_SequenceMatcher", None):
+            self.assertGreaterEqual(fuzzy_text_similarity("Nhẹ Buông", "Nhe Buong Official"), 65.0)
+            self.assertLess(fuzzy_text_similarity("Nhẹ Buông", "Hollow Front"), 40.0)
+            p_fb = parse_track_metadata("Hằng ssi - NHẸ BUÔNG | Official Music Video", "Hằng ssi")
+            self.assertEqual(p_fb.title, "NHẸ BUÔNG")
+            self.assertIn("Hằng ssi", p_fb.artists)
+
 
 class TestDurationAndTimestampScoring(unittest.TestCase):
     def test_duration_scoring_non_mv_vs_mv(self):

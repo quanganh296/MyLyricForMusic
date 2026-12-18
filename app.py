@@ -15,7 +15,7 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     RESOURCE_DIR = BASE_DIR
 
-if BASE_DIR not in sys.path:
+if not getattr(sys, "frozen", False) and BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 ERROR_LOG_FILE = os.path.join(BASE_DIR, "lyricnow_error.log")

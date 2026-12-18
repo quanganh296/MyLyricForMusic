@@ -46,7 +46,7 @@ try:
 except Exception as e:
     print(f"[WinAPI Warning] Could not set AppUserModelID: {e}")
 
-from modules.qt_compat import QApplication, QThread, QIcon, QTimer
+from modules.qt_compat import QApplication, QThread, QIcon, QTimer, Qt
 from modules.cache_manager import LyricsCache
 from modules.lyrics_provider import LyricsProvider
 from modules.media_listener import MediaListenerWorker
@@ -56,8 +56,22 @@ from modules.settings_dialog import SettingsDialog
 from modules.search_dialog import SearchDialog
 from modules.playlist_manager import PlaylistStore
 from modules.playlist_dialog import PlaylistDialog
+from modules.system_tray import SystemTrayManager
 from modules.version import APP_VERSION
-from modules.updater import UpdateCheckWorker, MandatoryUpdateDialog, cleanup_old_update_artifacts
+from modules.i18n import tr
+from modules.win_effects import (
+    enable_per_monitor_dpi_awareness,
+    set_windows_startup,
+    is_windows_startup_enabled,
+)
+from modules.updater import (
+    UpdateCheckWorker,
+    UpdateAvailableDialog,
+    apply_windows_self_update,
+    cleanup_old_update_artifacts,
+    get_check_interval_ms,
+    DEFAULT_CHECK_INTERVAL_MIN,
+)
 
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 PLAYLISTS_FILE = os.path.join(BASE_DIR, "playlists.json")
@@ -81,6 +95,22 @@ DEFAULT_SETTINGS = {
     "line_mode": 1,      # 0: 1 line, 1: 2 lines, 2: 3 lines (Mode 2)
     "align_mode": 0,     # 0: Center, 1: Left, 2: Right (Mode 2)
     "sync_offset": 0.0,
+    "lyric_lookahead_ms": 120,
+    "enable_global_hotkeys": True,
+    "always_show_controls": False,
+    "acrylic_enabled": True,
+    "acrylic_tint_alpha": 0.58,
+    "ghost_mode_on_lock": True,
+    "auto_hide_fullscreen": True,
+    "dock_mode": "off",
+    "ui_preset": "standard",
+    "start_with_windows": False,
+    "update_check_interval_min": DEFAULT_CHECK_INTERVAL_MIN,
+    "updater_etag": "",
+    "updater_cached_release": None,
+    "monitor_geometries": {},
+    "device_offsets_ms": {},
+    "track_offsets": {},
     "win_x": 350,
     "win_y": 120,
     "win_w": 680,
@@ -113,6 +143,15 @@ def save_settings(settings: dict):
 
 class LyricOverlayApp:
     def __init__(self):
+        # Enable Per-Monitor DPI Awareness v2 BEFORE QApplication initializes
+        enable_per_monitor_dpi_awareness()
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+            )
+        except Exception:
+            pass
+
         self.app = QApplication(sys.argv)
 
         # Explicit lifecycle control: NEVER auto-quit when popups/dialogs close or overlay hides briefly
@@ -128,13 +167,19 @@ class LyricOverlayApp:
         QTimer.singleShot(3500, lambda: cleanup_old_update_artifacts(BASE_DIR))
 
         self.settings = load_settings()
+        # Sync startup checkbox state with actual Windows HKCU Run registry when running natively
+        try:
+            if sys.platform == "win32" and QApplication.instance().platformName().lower() != "offscreen":
+                self.settings["start_with_windows"] = is_windows_startup_enabled("LyricNow")
+        except Exception:
+            pass
         self.cache_manager = LyricsCache(CACHE_DIR)
         self.lyrics_provider = LyricsProvider(self.cache_manager)
         self.playlist_store = PlaylistStore(PLAYLISTS_FILE)
 
-        # 1. Initialize Media Listener Worker in QThread
+        # 1. Initialize Event-Driven Media Listener Worker in QThread (1.5s slow calibration poll)
         self.media_thread = QThread()
-        self.media_worker = MediaListenerWorker(poll_interval=0.3)
+        self.media_worker = MediaListenerWorker(poll_interval=1.5)
         self.media_worker.moveToThread(self.media_thread)
 
         self.media_thread.started.connect(self.media_worker.run)
@@ -157,6 +202,23 @@ class LyricOverlayApp:
         self.overlay.request_playlist.connect(self.open_playlist)
         self.overlay.request_exit.connect(self.exit_app)
         self.overlay.settings_autosave.connect(save_settings)
+        self.overlay.visibility_changed.connect(lambda vis: self.bt_worker.set_paused(not vis))
+
+        # 3b. Windows System Tray Icon (Show/Hide, Ghost Mode unlock, Pill/Dock, Playlist, Search, Settings, Updates, Exit)
+        tray_icon_path = ICO_FILE if os.path.exists(ICO_FILE) else ICON_FILE
+        self.tray = SystemTrayManager(
+            self.app,
+            icon_path=tray_icon_path,
+            app_lang=self.settings.get("app_lang", "vi"),
+        )
+        self.tray.toggle_overlay_signal.connect(self.toggle_overlay_visibility)
+        self.tray.toggle_lock_signal.connect(self.overlay.toggle_lock)
+        self.tray.set_dock_mode_signal.connect(lambda m: self.overlay.set_dock_mode(m, save=True))
+        self.tray.open_playlist_signal.connect(self.open_playlist)
+        self.tray.open_search_signal.connect(self.open_search)
+        self.tray.open_settings_signal.connect(self.open_settings)
+        self.tray.open_update_signal.connect(self.show_available_update_dialog)
+        self.tray.exit_app_signal.connect(self.exit_app)
 
         # Show Overlay
         saved_pls = self.playlist_store.get_all()
@@ -166,10 +228,11 @@ class LyricOverlayApp:
         self.media_thread.start()
         self.bt_thread.start()
 
-        # 4. Mandatory Live Update Gate: check on startup + every 60 seconds while running!
-        # Uses rate-limit-free GitHub redirect pre-check so even an already-running app shuts down
-        # and pops up the mandatory update dialog within <=60s of a new release being published.
-        self._update_enforced = False
+        # 4. Graceful ETag-Conditional Update Checker (every 30-60 minutes; never force-closes running app!)
+        self._available_release = None
+        self._notified_release_ver = ""
+        self._pending_exit_update_path = ""
+        self._update_dialog = None
         self._update_worker = None
         self._old_update_workers = []
         self._active_modal = None
@@ -177,16 +240,17 @@ class LyricOverlayApp:
         self._playlist_dialog = None
         self._exiting = False
         self.update_timer = QTimer()
-        self.update_timer.timeout.connect(self.check_for_updates)
-        self.update_timer.start(60 * 1000)
-        QTimer.singleShot(350, self.check_for_updates)
+        self.update_timer.timeout.connect(lambda: self.check_for_updates(manual=False))
+        interval_ms = get_check_interval_ms(self.settings.get("update_check_interval_min", DEFAULT_CHECK_INTERVAL_MIN))
+        self.update_timer.start(interval_ms)
+        QTimer.singleShot(3000, lambda: self.check_for_updates(manual=False))
 
     def _cleanup_old_update_worker(self, w):
         if w in self._old_update_workers and not w.isRunning():
             self._old_update_workers.remove(w)
 
-    def check_for_updates(self):
-        if self._update_enforced or self._exiting:
+    def check_for_updates(self, manual: bool = False):
+        if self._exiting:
             return
         if self._update_worker and self._update_worker.isRunning():
             return
@@ -195,72 +259,100 @@ class LyricOverlayApp:
             self._update_worker = None
             self._old_update_workers.append(old_u)
             QTimer.singleShot(600, lambda w=old_u: self._cleanup_old_update_worker(w))
-        self._update_worker = UpdateCheckWorker(APP_VERSION, timeout=5.0, require_asset_ready=True)
-        self._update_worker.update_required.connect(self.on_mandatory_update_required)
+        self._update_worker = UpdateCheckWorker(
+            APP_VERSION,
+            timeout=6.0,
+            require_asset_ready=True,
+            etag="" if manual else str(self.settings.get("updater_etag") or ""),
+            cached_release=self.settings.get("updater_cached_release"),
+            manual=manual,
+        )
+        self._update_worker.etag_updated.connect(self._on_updater_etag_updated)
+        self._update_worker.update_available.connect(self.on_update_available)
+        self._update_worker.check_completed.connect(self._on_update_check_completed)
         self._update_worker.start()
 
-    def on_mandatory_update_required(self, release_info: dict):
-        if self._update_enforced or self._exiting:
+    def _on_updater_etag_updated(self, new_etag: str, release_dict):
+        changed = False
+        if new_etag and new_etag != self.settings.get("updater_etag"):
+            self.settings["updater_etag"] = new_etag
+            changed = True
+        if isinstance(release_dict, dict):
+            self.settings["updater_cached_release"] = release_dict
+            changed = True
+        if changed:
+            save_settings(self.settings)
+
+    def _on_update_check_completed(self, has_update: bool, is_manual: bool):
+        if is_manual and not has_update and isinstance(self._active_modal, SettingsDialog):
+            lang = self.settings.get("app_lang", "vi")
+            self._active_modal.set_update_check_status(tr(lang, "upd_up_to_date", ver=APP_VERSION))
+
+    def on_update_available(self, release_info: dict, is_manual: bool = False):
+        if self._exiting or not isinstance(release_info, dict):
             return
-        self._update_enforced = True
-        if hasattr(self, "update_timer") and self.update_timer:
-            self.update_timer.stop()
+        self._available_release = dict(release_info)
+        ver = str(release_info.get("version") or "")
+        lang = self.settings.get("app_lang", "vi")
 
-        # Immediately shut down running overlay, background media/BT workers & any open child popups/dialogs!
-        try:
-            if getattr(self, "media_worker", None):
-                self.media_worker.stop()
-            if getattr(self, "bt_worker", None):
-                self.bt_worker.stop()
-            if self._active_modal is not None:
-                try:
-                    self._active_modal.reject()
-                except Exception:
-                    pass
-                self._active_modal = None
-            if getattr(self, "_search_dialog", None) is not None:
-                try:
-                    self._search_dialog.close()
-                except Exception:
-                    pass
-                self._search_dialog = None
-            if getattr(self, "_playlist_dialog", None) is not None:
-                try:
-                    self._playlist_dialog.close()
-                except Exception:
-                    pass
-                self._playlist_dialog = None
-            if hasattr(self.overlay, "stop_playlist_mode"):
-                try:
-                    self.overlay.stop_playlist_mode()
-                except Exception:
-                    pass
-            if getattr(self.overlay, "_audio_popup", None):
-                try:
-                    self.overlay._audio_popup.close()
-                except Exception:
-                    pass
-            if hasattr(self.overlay, "sync_timer") and self.overlay.sync_timer:
-                self.overlay.sync_timer.stop()
-            if hasattr(self.overlay, "vol_sync_timer") and self.overlay.vol_sync_timer:
-                self.overlay.vol_sync_timer.stop()
-            if hasattr(self.overlay, "video_display") and self.overlay.video_display:
-                self.overlay.video_display.stop_video(clear_artwork=True)
-            self.overlay.hide()
-        except Exception:
-            pass
+        if hasattr(self, "tray") and self.tray:
+            self.tray.set_available_update(self._available_release)
 
-        dlg = MandatoryUpdateDialog(APP_VERSION, release_info, app_lang=self.settings.get("app_lang", "vi"))
+        if is_manual:
+            if isinstance(self._active_modal, SettingsDialog):
+                self._active_modal.set_update_check_status(tr(lang, "upd_tray_title", ver=ver))
+            self.show_available_update_dialog()
+            return
+
+        # Non-blocking notification once per release version (never interrupts running lyrics/music!)
+        if ver and ver != self._notified_release_ver:
+            self._notified_release_ver = ver
+            if hasattr(self, "tray") and self.tray:
+                self.tray.show_message(
+                    tr(lang, "upd_tray_title", ver=ver),
+                    tr(lang, "upd_tray_msg"),
+                )
+            if hasattr(self.overlay, "_show_status_toast") and self.overlay.isVisible():
+                self.overlay._show_status_toast(tr(lang, "upd_tray_title", ver=ver), duration_ms=3200)
+
+    def show_available_update_dialog(self):
+        if not self._available_release or self._exiting:
+            return
+        if getattr(self, "_update_dialog", None) is not None:
+            try:
+                if self._update_dialog.isVisible():
+                    self._update_dialog.raise_()
+                    self._update_dialog.activateWindow()
+                    return
+                self._update_dialog.close()
+            except Exception:
+                pass
+            self._update_dialog = None
+
+        dlg = UpdateAvailableDialog(
+            APP_VERSION,
+            self._available_release,
+            app_lang=self.settings.get("app_lang", "vi"),
+            parent=self.overlay,
+        )
+        dlg.applied_now.connect(lambda: self.exit_app(skip_exit_update=True))
+        dlg.staged_for_exit.connect(self._on_update_staged_for_exit)
+        dlg.finished.connect(lambda _r, d=dlg: setattr(self, "_update_dialog", None) if self._update_dialog is d else None)
+        self._update_dialog = dlg
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
-        dlg.exec()
-        # Regardless of whether auto-update started or user closed dialog, terminate old version!
-        self.exit_app()
+
+    def _on_update_staged_for_exit(self, staged_path: str):
+        self._pending_exit_update_path = str(staged_path or "")
+        lang = self.settings.get("app_lang", "vi")
+        if hasattr(self.overlay, "_show_status_toast") and self.overlay.isVisible():
+            self.overlay._show_status_toast(tr(lang, "upd_staged_ok"), duration_ms=3200)
 
     def open_settings(self):
         dlg = SettingsDialog(self.settings, self.overlay)
         dlg.settings_changed.connect(self.on_settings_updated)
+        dlg.check_updates_requested.connect(lambda: self.check_for_updates(manual=True))
         self._active_modal = dlg
         try:
             dlg.exec()
@@ -268,10 +360,25 @@ class LyricOverlayApp:
             if self._active_modal is dlg:
                 self._active_modal = None
 
+    def toggle_overlay_visibility(self):
+        if self.overlay.isVisible():
+            self.overlay.hide()
+        else:
+            self.overlay._hidden_by_fullscreen = False
+            self.overlay.show()
+            self.overlay.raise_()
+            self.overlay.activateWindow()
+
     def on_settings_updated(self, new_settings: dict):
+        prev_startup = bool(self.settings.get("start_with_windows", False))
         self.settings = new_settings
+        new_startup = bool(self.settings.get("start_with_windows", False))
+        if new_startup != prev_startup and QApplication.instance().platformName().lower() != "offscreen":
+            set_windows_startup(new_startup, app_name="LyricNow")
         save_settings(self.settings)
         self.overlay.apply_settings(self.settings)
+        if hasattr(self, "tray") and self.tray:
+            self.tray.set_language(self.settings.get("app_lang", "vi"))
 
     def open_search(self):
         # Reuse existing non-modal SearchDialog if already open; opening non-modally + async search
@@ -362,13 +469,19 @@ class LyricOverlayApp:
         except Exception:
             pass
 
-    def exit_app(self):
+    def exit_app(self, skip_exit_update: bool = False):
         if getattr(self, "_exiting", False):
             return
         self._exiting = True
         print("[App] Exiting LyricOverLay...")
         if hasattr(self, "update_timer") and self.update_timer:
             self.update_timer.stop()
+        if getattr(self, "_update_dialog", None) is not None:
+            try:
+                self._update_dialog.close()
+            except Exception:
+                pass
+            self._update_dialog = None
         if getattr(self, "_search_dialog", None) is not None:
             try:
                 self._search_dialog.close()
@@ -388,8 +501,10 @@ class LyricOverlayApp:
                 pass
         if getattr(self, "_update_worker", None) and self._update_worker.isRunning():
             self._update_worker.wait(500)
-        # Update settings with current window coordinates (ignore fullscreen geometry)
-        if not self.overlay.is_fullscreen:
+        if hasattr(self, "tray") and self.tray:
+            self.tray.hide()
+        # Update settings with current window coordinates (ignore fullscreen & dock pill geometry)
+        if not self.overlay.is_fullscreen and getattr(self.overlay, "_dock_mode", "off") == "off":
             self.settings["win_x"] = self.overlay.x()
             self.settings["win_y"] = self.overlay.y()
             if self.overlay.display_mode == 1:
@@ -410,6 +525,11 @@ class LyricOverlayApp:
         self.bt_worker.stop()
         self.bt_thread.quit()
         self.bt_thread.wait(2000)
+
+        # Apply any SHA-256 verified update staged via "Apply on Exit" cleanly without relaunching
+        staged_upd = getattr(self, "_pending_exit_update_path", "")
+        if (not skip_exit_update) and staged_upd and os.path.isfile(staged_upd) and getattr(sys, "frozen", False):
+            apply_windows_self_update(staged_upd, sys.executable, relaunch=False)
 
         self.app.quit()
 

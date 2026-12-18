@@ -64,6 +64,12 @@ class IconFactory:
         "stop": "fa5s.stop",
         "play": "fa5s.play",
         "pause": "fa5s.pause",
+        "ellipsis": "fa5s.ellipsis-h",
+        "pin": "fa5s.thumbtack",
+        "ghost": "fa5s.ghost",
+        "dock": "fa5s.compress-arrows-alt",
+        "sliders": "fa5s.sliders-h",
+        "tray": "fa5s.window-minimize",
     }
 
     @classmethod

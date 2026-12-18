@@ -1,5 +1,29 @@
 # Lịch sử cập nhật LyricNow
 
+## v1.3.2
+- **Đồng bộ lời siêu mượt & chính xác tuyệt đối (Phase 1):**
+  - Chuyển bộ lắng nghe Windows GSMTC sang hướng sự kiện (`TimelinePropertiesChanged`, `PlaybackInfoChanged`, `MediaPropertiesChanged`, `CurrentSessionChanged`), chỉ hiệu chỉnh chậm 1.5 giây và bù chuẩn độ tuổi `LastUpdatedTime` theo tốc độ phát (`playback_rate`).
+  - Dùng đồng hồ nội bộ `PlaybackClock` hiệu chỉnh trượt mượt (`slew`) khi lệch dưới 200ms và nhảy tức thì khi tua/chuyển bài; tìm dòng bằng thuật toán tìm kiếm nhị phân `bisect` kèm **chuyển dòng sớm (`lookahead` 120ms, tuỳ chỉnh trong Cài đặt)**.
+  - Lưu **bù trễ riêng cho từng thiết bị âm thanh** (loa máy tính, tai nghe Bluetooth...) trong `config.json`.
+  - Hỗ trợ chỉnh lệch lời từng bài `±50ms` bằng phím tắt toàn cục chống trùng phím máy/Chrome (**`Ctrl+Alt+Shift+Trái/Phải`**, **`Ctrl+Alt+Shift+Xuống`** để đặt lại 0ms, có thể bật/tắt hoàn toàn trong Cài đặt để chỉ dùng chuột) kèm thông báo thoáng qua trên overlay.
+  - Thêm bảng **Debug đồng bộ** (`Ctrl+Shift+D`) hiển thị vị trí GSMTC thô, đồng hồ nội bộ, độ lệch, tuổi `LastUpdatedTime`, tốc độ phát và tổng offset đang áp dụng; tự dừng timer vẽ khi tạm dừng/không phát nhạc để tiết kiệm CPU.
+- **Nhận diện lời chính xác & chống ghép nhầm tuyệt đối (Phase 2):**
+  - Chống race condition khi chuyển bài liên tục bằng debounce 400ms và `generation ID` (`TrackGenerationTracker`) — chuyển bài liên tiếp 10 lần không bao giờ hiện lời của bài trước.
+  - Nâng cấp bộ tách tiêu đề có cấu trúc (hỗ trợ YouTube dạng `"Tên bài | Ca sĩ ft ... | OFFICIAL MV - Tên hãng"`, loại bỏ nhãn hãng đĩa, ưu tiên trường `track`/`artist`/`album` từ `yt-dlp`) kết hợp so khớp mờ Unicode (`rapidfuzz`, bỏ dấu tiếng Việt, chuyển Hán phồn/giản `OpenCC`) và đối chiếu nghiêm ngặt thời lượng (`LRCLIB /api/get?duration=...`, kiểm tra timestamp dòng cuối).
+  - Bỏ qua quảng cáo YouTube và nội dung không phải nhạc; cache theo khóa ổn định (`video_id` hoặc `track+artist+duration`) hỗ trợ **ghim cố định** kết quả đã chọn.
+  - Thêm ngưỡng tin cậy và hộp thoại **"Sai lời?"** cho phép chọn nhanh trong tối đa **5 ứng viên** (kèm nguồn, độ lệch thời lượng, xem trước lời) rồi ghim vào cache.
+  - Chế độ Karaoke tự dùng tô từng từ chuẩn cho Enhanced LRC có timestamp từng từ và chuyển sang tô gradient ngang mượt mà theo dòng với LRC thường.
+- **Giao diện tối giản hiện đại, nền mờ Acrylic thật & Ghost Mode (Phase 3):**
+  - Mặc định chỉ hiện lời bài hát; thanh công cụ và điều khiển **fade-in khi rê chuột** và tự ẩn sau ~2 giây không tương tác (có tuỳ chọn **Luôn hiện** trong Cài đặt), giữ nguyên vị trí dòng lời không bị nhảy dọc.
+  - **Nền mờ thật Windows DWM Acrylic** (`SetWindowCompositionAttribute`) kèm lớp phủ tối tuỳ chỉnh 50–65% và viền/bóng chữ sắc nét giúp lời đọc rõ trên cả nền sáng lẫn nền nhiều chữ.
+  - **Ghost Mode (xuyên chuột khi khóa vị trí)** dùng `WS_EX_TRANSPARENT` kèm phím tắt toàn cục **`Ctrl+Alt+Shift+G`** và nút mở khóa ở **Khay hệ thống (System Tray)**; tự động ẩn overlay khi ứng dụng khác chạy toàn màn hình.
+  - Gọn hóa thanh trên (bộ chuyển chế độ **Lyric | Karaoke | Video** bên trái; Cài đặt, Khóa và menu **`⋯`** bên phải) và thanh dưới (nút `-10s/+10s` chỉ hiện khi hover hoặc ở chế độ Video, gộp **Âm lượng + Thiết bị phát + Pin Bluetooth** thành 1 chip mở popup chung, chuyển số phiên bản vào **Cài đặt → Giới thiệu**, thêm **thanh tua mỏng ~2px** ở mép dưới).
+  - Làm sạch tiêu đề 1 dòng `"Tên bài — Ca sĩ"` tự cuộn ngang mượt khi dài; thêm chế độ **Pill / Dock (~48px dán mép trên/dưới)** và **3 preset giao diện** (**Minimal**, **Standard**, **Full**), hỗ trợ đủ 8 ngôn ngữ.
+- **Ổn định, tiết kiệm tài nguyên & tiện ích hệ thống (Phase 4):**
+  - Tối ưu kiểm tra cập nhật sang chu kỳ **45 phút** (30–60 phút) dùng **`ETag` / `If-None-Match`** (HTTP `304 Not Modified`, không chạm giới hạn GitHub API), **xác thực mã toàn vẹn SHA-256** theo `SHA256SUMS.txt` kèm cơ chế đổi tên an toàn nguyên bản Windows; thay hộp thoại chặn bắt buộc bằng thông báo mềm cho phép **Cập nhật ngay**, **Áp dụng khi thoát**, hoặc **Để sau** (và nút kiểm tra thủ công trong **Cài đặt → Giới thiệu**).
+  - Thêm tuỳ chọn **Khởi động cùng Windows** (`HKCU\...\Run`, không cần quyền Admin), **nhớ vị trí & kích thước theo từng màn hình** tự kẹp an toàn trong khung màn hình, và bật **Per-Monitor DPI v2** (cả manifest lẫn runtime) hiển thị sắc nét giữa các màn hình khác tỷ lệ phóng to.
+  - Giảm mạnh tài nguyên khi ẩn/thu gọn xuống khay hệ thống (dừng hẳn timer vẽ, tạm dừng giải mã video & quét Bluetooth) và hạ tần số vẽ khi ở chế độ Pill / Dock.
+
 ## v1.3.1
 - **Chấm dứt triệt để lỗi nhận nhầm lời sang bài khác sai nghệ sĩ (ví dụ `Hằng ssi - LETTING GO` bị hiện lời tiếng Anh của `Hollow Front`):**
   - Nâng cấp `_is_wrong_artist_mismatch` chặn triệt để mọi kết quả sai nghệ sĩ trên cả hệ chữ Latin/Việt/Anh lẫn CJK (đồng bộ kiểm tra cho cả ZingMP3, LRCLIB, NetEase và tự xóa cache cũ ghép nhầm), đồng thời hỗ trợ chuẩn tên nghệ sĩ 2 ký tự (`Vũ.`, `IU`, `CL`...) và giữ nguyên hỗ trợ phiên âm Latin/CJK (`米津玄師` ↔ `Kenshi Yonezu`).

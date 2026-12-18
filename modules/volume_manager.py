@@ -150,6 +150,18 @@ class VolumeManager:
         self._bind_active_device(force=False)
         return self._device_name
 
+    def get_device_id(self) -> str:
+        self._bind_active_device(force=False)
+        return str(self._current_device_id or "")
+
+    def get_device_key(self) -> str:
+        """Stable key for persisting per-output-device audio sync offset in config.json."""
+        dev_id = self.get_device_id()
+        if dev_id:
+            return dev_id
+        name = (self._device_name or "").strip()
+        return f"name:{name.lower()}" if name else "default"
+
     def list_output_devices(self, bt_device_name: str = "") -> list:
         """
         Lists all currently active Windows audio playback (render) endpoints

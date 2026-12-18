@@ -1,14 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
 
-datas = collect_data_files('qtawesome') + [('assets', 'assets')]
+datas = collect_data_files('qtawesome') + collect_data_files('opencc') + [('assets', 'assets')]
 
 a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=['qtawesome', 'qtpy', 'yt_dlp', 'PyQt6.QtMultimedia'],
+    hiddenimports=['qtawesome', 'qtpy', 'yt_dlp', 'PyQt6.QtMultimedia', 'rapidfuzz', 'opencc'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -267,7 +267,8 @@ class ThemeExtractor:
 
     @classmethod
     def create_blurred_background(cls, source, target_w: int = 520, target_h: int = 280,
-                                  blur_radius: int = 26, scrim_rgb: tuple = None) -> QPixmap:
+                                  blur_radius: int = 26, scrim_rgb: tuple = None,
+                                  scrim_alpha: float = 0.56) -> QPixmap:
         img = _pil_from_source(source)
         if img is None:
             return QPixmap()
@@ -293,11 +294,12 @@ class ThemeExtractor:
             blurred = img.resize((work_w, work_h), Image.Resampling.BILINEAR)
             blurred = blurred.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
-            # Blend with deep tinted scrim so blurred video shines through while lyrics stay crisp
+            # Blend with deep tinted scrim (50-65% adjustable) so blurred artwork shines while lyrics stay crisp
             if scrim_rgb is None:
                 scrim_rgb = (12, 16, 28)
+            eff_alpha = max(0.35, min(0.85, float(scrim_alpha)))
             overlay = Image.new("RGB", (work_w, work_h), scrim_rgb)
-            blended = Image.blend(blurred, overlay, alpha=0.52)
+            blended = Image.blend(blurred, overlay, alpha=eff_alpha)
 
             return _pil_to_qpixmap(blended)
         except Exception as e:

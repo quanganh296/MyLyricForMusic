@@ -7,4 +7,6 @@ yt-dlp
 winsdk
 pycaw
 psutil
+rapidfuzz
+opencc-python-reimplemented
 pyinstaller

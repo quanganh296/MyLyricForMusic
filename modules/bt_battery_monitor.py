@@ -484,6 +484,7 @@ class BluetoothBatteryWorker(QObject):
         super().__init__()
         self.poll_interval = poll_interval
         self._running = True
+        self._paused = False
         self._last_sig = None
 
         # Cached recent BLE per-earbud readings (timestamped, expire after 25s)
@@ -785,10 +786,17 @@ class BluetoothBatteryWorker(QObject):
             source="Windows HFP",
         ))
 
+    def set_paused(self, paused: bool) -> None:
+        """Suspends Bluetooth polling while the overlay is hidden/minimized to save CPU/battery."""
+        self._paused = bool(paused)
+
     async def _monitor_loop(self):
         watcher, token = self._start_ble_watcher()
         try:
             while self._running:
+                if self._paused:
+                    await asyncio.sleep(0.35)
+                    continue
                 try:
                     state = await self._poll_once()
                     sig = state.signature()
@@ -797,10 +805,10 @@ class BluetoothBatteryWorker(QObject):
                         self.battery_updated.emit(state)
                 except Exception as e:
                     print(f"[BTMonitor Poll Error] {e}")
-                # Sleep in short increments so stop() exits promptly
+                # Sleep in short increments so stop() or pause exits promptly
                 steps = max(1, int(self.poll_interval / 0.25))
                 for _ in range(steps):
-                    if not self._running:
+                    if not self._running or self._paused:
                         break
                     await asyncio.sleep(0.25)
         finally:

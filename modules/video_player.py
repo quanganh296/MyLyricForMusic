@@ -33,6 +33,7 @@ class VideoStreamResolver(QThread):
     """Background worker that resolves the EXACT YouTube video ID and direct playable MP4 stream URL."""
     video_id_found = Signal(str, str)        # req_key, video_id (emitted immediately so video ID locks!)
     original_title_found = Signal(str, str, str, str)  # req_key, video_id, orig_title, orig_author
+    track_metadata_found = Signal(str, str, dict)      # req_key, video_id, {track, artist, album}
     intro_offset_found = Signal(str, str, float)  # req_key, video_id, non-music intro duration (sec)
     artwork_fetched = Signal(str, bytes)     # req_key, thumb_bytes (emitted immediately before yt-dlp)
     resolved = Signal(str, str, str, bytes)  # req_key, video_id, stream_url, thumb_bytes
@@ -230,6 +231,17 @@ class VideoStreamResolver(QThread):
             if self._cancelled:
                 return
 
+            if isinstance(info, dict):
+                yt_track = str(info.get("track") or "").strip()
+                yt_artist = str(info.get("artist") or info.get("creator") or "").strip()
+                yt_album = str(info.get("album") or "").strip()
+                if yt_track or yt_artist or yt_album:
+                    self.track_metadata_found.emit(
+                        self.req_key,
+                        vid,
+                        {"track": yt_track, "artist": yt_artist, "album": yt_album},
+                    )
+
             if stream_url:
                 self.resolved.emit(self.req_key, vid, stream_url, thumb_bytes)
             else:
@@ -249,6 +261,7 @@ class RoundedVideoDisplay(QWidget):
     clicked = Signal()
     video_id_resolved = Signal(str, str)            # req_key, locked YouTube video_id
     original_title_resolved = Signal(str, str, str, str)  # req_key, video_id, orig_title, orig_author
+    track_metadata_resolved = Signal(str, str, dict)      # req_key, video_id, {track, artist, album}
     intro_offset_resolved = Signal(str, str, float) # req_key, video_id, MV intro sec
     artwork_ready = Signal(str, bytes)              # req_key, thumb_bytes (HD YouTube thumbnail)
     video_frame_artwork_ready = Signal(str, QImage) # req_key, decoded video frame fallback
@@ -398,6 +411,7 @@ class RoundedVideoDisplay(QWidget):
         )
         self.resolver.video_id_found.connect(self._on_video_id_found)
         self.resolver.original_title_found.connect(self._on_original_title_found)
+        self.resolver.track_metadata_found.connect(self._on_track_metadata_found)
         self.resolver.intro_offset_found.connect(self._on_intro_offset_found)
         self.resolver.artwork_fetched.connect(self._on_artwork_fetched)
         self.resolver.resolved.connect(self._on_stream_resolved)
@@ -455,6 +469,11 @@ class RoundedVideoDisplay(QWidget):
         if req_key != self.current_req_key or not orig_title:
             return
         self.original_title_resolved.emit(req_key, vid, orig_title, orig_author)
+
+    def _on_track_metadata_found(self, req_key: str, vid: str, meta: dict):
+        if req_key != self.current_req_key or not isinstance(meta, dict):
+            return
+        self.track_metadata_resolved.emit(req_key, vid, meta)
 
     def _on_intro_offset_found(self, req_key: str, vid: str, intro_sec: float):
         if req_key != self.current_req_key or intro_sec < 3.0:

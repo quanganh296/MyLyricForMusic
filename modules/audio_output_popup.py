@@ -1,6 +1,6 @@
 import re
 from modules.qt_compat import (
-    QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QSlider,
     Qt, Signal, QPoint, QRect, QRectF, QTimer, QPainter, QColor, QPen, QApplication
 )
 try:
@@ -155,12 +155,26 @@ class AudioOutputPopup(QWidget):
     clicking anywhere outside NEVER freezes hover cursors or breaks overlay clicks!
     """
     device_selected = Signal(str)
+    volume_changed = Signal(int)
+    mute_toggled = Signal()
     closed = Signal()
 
-    def __init__(self, devices: list, accent_hex: str = "#38bdf8", app_lang: str = "vi", parent=None):
+    def __init__(
+        self,
+        devices: list,
+        accent_hex: str = "#38bdf8",
+        app_lang: str = "vi",
+        volume: int = 50,
+        muted: bool = False,
+        bt_state=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.accent_hex = accent_hex or "#38bdf8"
         self.app_lang = app_lang or "vi"
+        self._vol = max(0, min(100, int(volume or 0)))
+        self._muted = bool(muted)
+        self._bt_state = bt_state
         self._dismissed = False
         self._filter_installed = False
         self._render_opacity = 1.0
@@ -185,31 +199,123 @@ class AudioOutputPopup(QWidget):
 
         self._build_ui(devices)
 
+    def _refresh_vol_ui(self):
+        if hasattr(self, "btn_mute_pop"):
+            icon_key = "mute" if (self._muted or self._vol == 0) else "volume"
+            col = "#f43f5e" if (self._muted or self._vol == 0) else self.accent_hex
+            self.btn_mute_pop.setIcon(IconFactory.create_icon(icon_key, col, 14))
+        if hasattr(self, "lbl_vol_pop"):
+            self.lbl_vol_pop.setText(tr(self.app_lang, "mute") if self._muted else f"{self._vol}%")
+
+    def _on_pop_slider(self, val: int):
+        self._vol = max(0, min(100, int(val)))
+        if self._vol > 0 and self._muted:
+            self._muted = False
+        self._refresh_vol_ui()
+        self.volume_changed.emit(self._vol)
+
+    def _on_pop_mute(self):
+        self._muted = not self._muted
+        self._refresh_vol_ui()
+        self.mute_toggled.emit()
+
     def _build_ui(self, devices: list):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 12)
         lay.setSpacing(6)
 
-        # Header row
+        extra_h = 0
+
+        # 1. Unified Volume Slider Row
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(8)
+        self.btn_mute_pop = QPushButton()
+        self.btn_mute_pop.setFixedSize(26, 26)
+        self.btn_mute_pop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mute_pop.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); border: none; border-radius: 6px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.18); }"
+        )
+        self.btn_mute_pop.clicked.connect(self._on_pop_mute)
+
+        self.slider_vol_pop = QSlider(Qt.Orientation.Horizontal)
+        self.slider_vol_pop.setRange(0, 100)
+        self.slider_vol_pop.setValue(self._vol)
+        self.slider_vol_pop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slider_vol_pop.setStyleSheet(f"""
+            QSlider::groove:horizontal {{ height: 5px; background: rgba(255,255,255,0.20); border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: {self.accent_hex}; border-radius: 2px; }}
+            QSlider::handle:horizontal {{
+                background: #ffffff; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px;
+            }}
+        """)
+        self.slider_vol_pop.valueChanged.connect(self._on_pop_slider)
+
+        self.lbl_vol_pop = QLabel("")
+        self.lbl_vol_pop.setFixedWidth(38)
+        self.lbl_vol_pop.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_vol_pop.setStyleSheet("font-size: 11px; font-weight: bold; color: #f8fafc; background: transparent;")
+        self._refresh_vol_ui()
+
+        vol_row.addWidget(self.btn_mute_pop)
+        vol_row.addWidget(self.slider_vol_pop, stretch=1)
+        vol_row.addWidget(self.lbl_vol_pop)
+        lay.addLayout(vol_row)
+        extra_h += 36
+
+        # 2. Bluetooth Headphone Battery Card (when connected)
+        bt = self._bt_state
+        if bt is not None and getattr(bt, "connected", False):
+            bt_parts = []
+            if getattr(bt, "has_lr_split", False):
+                if bt.left_connected and bt.left_battery is not None:
+                    bt_parts.append(f"L {bt.left_battery}%")
+                if bt.right_connected and bt.right_battery is not None:
+                    bt_parts.append(f"R {bt.right_battery}%")
+                if bt.case_battery is not None:
+                    bt_parts.append(f"Case {bt.case_battery}%")
+            elif getattr(bt, "overall_battery", None) is not None:
+                bt_parts.append(f"{bt.overall_battery}%")
+
+            bt_card = QFrame()
+            bt_card.setStyleSheet(
+                "background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.12); border-radius: 7px;"
+            )
+            bt_lay = QHBoxLayout(bt_card)
+            bt_lay.setContentsMargins(8, 5, 8, 5)
+            bt_lay.setSpacing(6)
+            ic_bt = QLabel()
+            ic_bt.setPixmap(IconFactory.create_pixmap("headphones", self.accent_hex, 13))
+            ic_bt.setFixedSize(16, 16)
+            bt_name = (bt.device_name or "Bluetooth")[:22]
+            bt_summary = " | ".join(bt_parts) if bt_parts else "Connected"
+            lbl_bt = QLabel(f"{bt_name}: {bt_summary}")
+            lbl_bt.setStyleSheet("font-size: 11px; font-weight: 600; color: #e2e8f0; background: transparent;")
+            bt_lay.addWidget(ic_bt)
+            bt_lay.addWidget(lbl_bt, stretch=1)
+            lay.addWidget(bt_card)
+            extra_h += 34
+
+        # Subtle divider
+        div0 = QFrame()
+        div0.setFixedHeight(1)
+        div0.setStyleSheet("background-color: rgba(255, 255, 255, 0.12); border: none;")
+        lay.addWidget(div0)
+
+        # 3. Output Device Switcher Header
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
         ic_hdr = QLabel()
-        ic_hdr.setPixmap(IconFactory.create_pixmap("volume", self.accent_hex, 13))
-        ic_hdr.setFixedSize(16, 16)
+        ic_hdr.setPixmap(IconFactory.create_pixmap("headphones", self.accent_hex, 12))
+        ic_hdr.setFixedSize(15, 15)
         lbl_hdr = QLabel(tr(self.app_lang, "audio_out_title"))
         lbl_hdr.setStyleSheet(
-            "font-size: 11px; font-weight: bold; color: #e2e8f0; background: transparent; "
+            "font-size: 11px; font-weight: bold; color: #cbd5e1; background: transparent; "
             "font-family: 'Segoe UI', 'Yu Gothic UI', 'Malgun Gothic', 'Microsoft YaHei UI', sans-serif;"
         )
         hdr.addWidget(ic_hdr)
         hdr.addWidget(lbl_hdr, stretch=1)
         lay.addLayout(hdr)
-
-        # Subtle divider
-        div = QFrame()
-        div.setFixedHeight(1)
-        div.setStyleSheet("background-color: rgba(255, 255, 255, 0.12); border: none;")
-        lay.addWidget(div)
 
         if not devices:
             lbl_empty = QLabel(tr(self.app_lang, "audio_out_empty"))
@@ -223,8 +329,8 @@ class AudioOutputPopup(QWidget):
                 lay.addWidget(row)
             row_count = len(devices)
 
-        pop_w = 292
-        pop_h = min(380, 44 + row_count * 52 + 10)
+        pop_w = 304
+        pop_h = min(460, 44 + extra_h + row_count * 52 + 12)
         self.setFixedSize(pop_w, pop_h)
 
     def _install_dismiss_filter(self):

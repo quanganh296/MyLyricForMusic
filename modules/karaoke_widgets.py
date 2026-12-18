@@ -1,9 +1,10 @@
 import math
 import re
+from typing import Any, Dict, List, Tuple
 from modules.qt_compat import (
-    QWidget, QPushButton, QMenu, Qt, Signal, QTimer,
+    QWidget, QLabel, QPushButton, QMenu, Qt, Signal, QTimer,
     QPainter, QPainterPath, QColor, QFont, QFontMetrics,
-    QPen, QRect, QRectF, QSize, QSizePolicy
+    QPen, QBrush, QLinearGradient, QRect, QRectF, QSize, QSizePolicy
 )
 from modules.icon_factory import IconFactory
 from modules.i18n import tr
@@ -36,12 +37,32 @@ def _count_line_syllables(text: str) -> float:
     return max(1.0, float(cjk_count) + lat_syl)
 
 
+def has_explicit_word_timestamps(line: Dict[str, Any]) -> bool:
+    """Returns True ONLY when the lyric line carries real word-level timestamps (e.g. Enhanced LRC)."""
+    if not isinstance(line, dict):
+        return False
+    words = line.get("words")
+    return isinstance(words, list) and len(words) >= 2
+
+
+def compute_line_time_span(lines: List[Dict[str, Any]], idx: int) -> Tuple[float, float]:
+    """Computes clean (line_start, line_end) timestamps for line-level smooth gradient sweep."""
+    if not lines or idx < 0 or idx >= len(lines):
+        return 0.0, 0.0
+    t_start = float(lines[idx].get("time", 0.0))
+    if idx + 1 < len(lines):
+        raw_gap = max(0.35, float(lines[idx + 1].get("time", t_start + 3.5)) - t_start)
+        active_dur = min(raw_gap * 0.94, 7.5)
+    else:
+        active_dur = 4.0
+    return t_start, t_start + max(0.35, active_dur)
+
+
 def build_karaoke_word_schedule(lines: list, idx: int) -> list:
     """
-    Computes exact word/character highlight intervals [{"text", "start", "end", "is_space"}]
-    for lines[idx], automatically adapting speed to BOTH slow ballads AND fast rap verses!
-    Uses true enhanced LRC <mm:ss.xx> word timestamps when present, otherwise computes
-    local tempo from surrounding lines + syllable & punctuation breath weighting.
+    Builds exact word-level highlight intervals ONLY when lines[idx] contains real Enhanced LRC
+    or word-level timestamps. For line-only LRC, returns tokenized words sharing the uniform line
+    span so KaraokeLyricWidget renders a smooth line-level gradient instead of guessing word weights.
     """
     if not lines or idx < 0 or idx >= len(lines):
         return []
@@ -51,11 +72,11 @@ def build_karaoke_word_schedule(lines: list, idx: int) -> list:
     if not text:
         return []
 
-    t_start = float(line.get("time", 0.0))
+    t_start, t_end = compute_line_time_span(lines, idx)
 
-    # 1. Exact enhanced word-level LRC timestamps (<mm:ss.xx>) if present
-    explicit_words = line.get("words")
-    if isinstance(explicit_words, list) and len(explicit_words) >= 2:
+    # 1. Exact enhanced word-level LRC timestamps (<mm:ss.xx>) when present
+    if has_explicit_word_timestamps(line):
+        explicit_words = line["words"]
         next_line_t = float(lines[idx + 1]["time"]) if idx + 1 < len(lines) else (t_start + 3.5)
         out = []
         for wi, w in enumerate(explicit_words):
@@ -73,100 +94,314 @@ def build_karaoke_word_schedule(lines: list, idx: int) -> list:
         if out:
             return out
 
-    # 2. Estimate local vocal tempo (syllables/sec) from nearby non-break lines [-2..+2]
-    total_syl = 0.0
-    total_dur = 0.0
-    for j in range(max(0, idx - 2), min(len(lines) - 1, idx + 3)):
-        gap = float(lines[j + 1]["time"]) - float(lines[j]["time"])
-        if 0.35 <= gap <= 7.5:
-            syl = _count_line_syllables(lines[j].get("text", ""))
-            total_syl += syl
-            total_dur += gap
-
-    local_rate = (total_syl / total_dur) if total_dur >= 0.6 else 3.2
-    local_rate = max(1.1, min(11.5, local_rate))  # Supports slow 1.1 syl/s ballad up to 11.5 syl/s fast rap!
-
-    cur_syl = _count_line_syllables(text)
-    est_sing_dur = cur_syl / local_rate
-
-    if idx + 1 < len(lines):
-        raw_gap = max(0.25, float(lines[idx + 1]["time"]) - t_start)
-        # If gap is a normal vocal phrase (ballad OR fast rap), lock tightly to raw_gap!
-        # Only cap when raw_gap clearly includes a long instrumental pause after a short phrase.
-        if raw_gap <= max(est_sing_dur * 1.50, 2.6):
-            active_dur = raw_gap * 0.94
-        else:
-            active_dur = min(raw_gap * 0.90, max(est_sing_dur * 1.18, 2.0))
-    else:
-        active_dur = max(1.4, min(6.0, est_sing_dur * 1.05))
-
-    # 3. Split into renderable tokens & assign phonetic + punctuation pause weights
+    # 2. Line-only LRC: tokenize for clean word-wrapping only (no fake word-weight timing!)
     raw_tokens = _TOKEN_SPLIT_RE.findall(text)
     if not raw_tokens:
-        return [{"text": text, "start": t_start, "end": t_start + active_dur, "is_space": False}]
+        return [{"text": text, "start": t_start, "end": t_end, "is_space": False}]
+    return [
+        {"text": tok, "start": t_start, "end": t_end, "is_space": tok.isspace()}
+        for tok in raw_tokens
+    ]
 
-    weights = []
-    pauses = []
-    for tok in raw_tokens:
-        if tok.isspace():
-            weights.append(0.08)
-            pauses.append(0.0)
-            continue
 
-        if _CJK_CHAR_RE.search(tok):
-            w = 1.0
-        else:
-            core = re.sub(r'[^\w\u00c0-\u024f\u1e00-\u1eff]', '', tok)
-            if not core:
-                w = 0.20
+class OutlinedLyricLabel(QLabel):
+    """
+    Lightweight custom-painted QLabel adding a crisp dark outline + subtle shadow around lyric text
+    so lyrics stay 100% legible over bright white webpages, text editors, and colorful videos
+    without the heavy CPU cost of QGraphicsDropShadowEffect.
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._outline_alpha = 185
+
+    def set_outline_alpha(self, alpha: int) -> None:
+        a = max(0, min(255, int(alpha)))
+        if a != self._outline_alpha:
+            self._outline_alpha = a
+            self.update()
+
+    def paintEvent(self, event):
+        txt = self.text()
+        if not txt:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(self.font())
+
+        flags = int(self.alignment())
+        if self.wordWrap():
+            flags |= int(Qt.TextFlag.TextWordWrap)
+
+        rect = self.contentsRect()
+        if self._outline_alpha > 0:
+            outline_col = QColor(0, 0, 0, self._outline_alpha)
+            painter.setPen(outline_col)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)):
+                painter.drawText(rect.translated(dx, dy), flags, txt)
+
+        fg = self.palette().color(self.foregroundRole())
+        painter.setPen(fg)
+        painter.drawText(rect, flags, txt)
+        painter.end()
+
+
+class SegmentedModeSwitch(QWidget):
+    """
+    Sleek 3-segment mode switcher: [ Lyric | Karaoke | Video ]
+    Placed on the left side of the simplified top bar; 1-click switch with adaptive accent highlight.
+    """
+    mode_selected = Signal(int)
+
+    SEGMENTS = (
+        (2, "mode_2_name", "align_center"),
+        (3, "mode_3_name", "microphone"),
+        (1, "mode_1_name", "film"),
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._mode = 2
+        self._accent_hex = "#38bdf8"
+        self._app_lang = "vi"
+        self._hover_idx = -1
+        self._seg_rects: List[QRectF] = []
+        self.setFixedHeight(26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._recompute_width()
+
+    def set_language(self, lang: str) -> None:
+        lang = lang or "vi"
+        if lang != self._app_lang:
+            self._app_lang = lang
+            self._recompute_width()
+            self.update()
+
+    def set_mode_state(self, mode: int, accent_hex: str = None) -> None:
+        m = mode if mode in (1, 2, 3) else 2
+        changed = (m != self._mode)
+        self._mode = m
+        if accent_hex and accent_hex != self._accent_hex:
+            self._accent_hex = accent_hex
+            changed = True
+        if changed:
+            self.update()
+
+    def _recompute_width(self) -> None:
+        font = QFont("Segoe UI", 9)
+        font.setPixelSize(11)
+        font.setBold(True)
+        fm = QFontMetrics(font)
+        total_w = 6
+        for _, key, _ in self.SEGMENTS:
+            lbl = tr(self._app_lang, key)
+            total_w += max(56, fm.horizontalAdvance(lbl) + 28)
+        self.setFixedWidth(min(276, total_w))
+
+    def _compute_seg_rects(self) -> List[QRectF]:
+        w = float(self.width())
+        h = float(self.height())
+        pad = 2.0
+        inner_w = max(30.0, w - 2.0 * pad)
+        n = len(self.SEGMENTS)
+        seg_w = inner_w / n
+        return [QRectF(pad + i * seg_w, pad, seg_w, h - 2.0 * pad) for i in range(n)]
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        rects = self._compute_seg_rects()
+        hit = -1
+        for i, r in enumerate(rects):
+            if r.contains(pos):
+                hit = i
+                break
+        if hit != self._hover_idx:
+            self._hover_idx = hit
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            for i, r in enumerate(self._compute_seg_rects()):
+                if r.contains(pos):
+                    target_mode = self.SEGMENTS[i][0]
+                    self.mode_selected.emit(target_mode)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QColor(255, 255, 255, 36))
+        painter.setBrush(QColor(15, 23, 42, 165))
+        painter.drawRoundedRect(outer, 7.0, 7.0)
+
+        accent = QColor(self._accent_hex)
+        if not accent.isValid():
+            accent = QColor("#38bdf8")
+
+        font = QFont("Segoe UI", 9)
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+
+        rects = self._compute_seg_rects()
+        for i, ((m_id, key, ic_key), r) in enumerate(zip(self.SEGMENTS, rects)):
+            active = (m_id == self._mode)
+            hovered = (i == self._hover_idx) and not active
+            if active:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(accent)
+                painter.drawRoundedRect(r, 5.5, 5.5)
+                fg_hex = "#09090b"
+            elif hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 28))
+                painter.drawRoundedRect(r, 5.5, 5.5)
+                fg_hex = "#ffffff"
             else:
-                vg = len(_VOWEL_GROUP_RE.findall(core))
-                # Blend vowel groups & char length so multi-syllable English words take longer than 'I'/'a'
-                w = max(0.75, min(3.8, 0.65 * max(1, vg) + 0.10 * len(core)))
+                fg_hex = "#cbd5e1"
 
-        # Natural breath pause after punctuation marks
-        p = 0.0
-        stripped = tok.rstrip()
-        if stripped.endswith((",", "、", "，")):
-            p = 0.75
-        elif stripped.endswith((".", "!", "?", ";", "…", "。", "！", "？")):
-            p = 1.10
+            lbl = tr(self._app_lang, key)
+            pix = IconFactory.create_pixmap(ic_key, fg_hex, 11)
+            tw = fm.horizontalAdvance(lbl)
+            iw = pix.width() if not pix.isNull() else 0
+            gap = 4 if iw > 0 else 0
+            cx = r.x() + max(4.0, (r.width() - (iw + gap + tw)) / 2.0)
+            if iw > 0:
+                painter.drawPixmap(int(round(cx)), int(round(r.y() + (r.height() - pix.height()) / 2.0)), pix)
+            painter.setPen(QColor(fg_hex))
+            painter.drawText(
+                QRectF(cx + iw + gap, r.y(), max(10.0, r.width() - (cx - r.x()) - iw - gap), r.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                lbl,
+            )
 
-        weights.append(w)
-        pauses.append(p)
+        painter.end()
 
-    # Last token does not need a trailing breath pause
-    if pauses:
-        pauses[-1] = 0.0
 
-    total_w = sum(weights) + sum(pauses)
-    if total_w <= 0.0:
-        total_w = 1.0
+class ThinSeekBar(QWidget):
+    """
+    Ultra-thin ~2px interactive progress bar placed along the bottom edge of the overlay.
+    Expands smoothly to 4px on hover and supports click & drag seeking.
+    """
+    seek_requested = Signal(float)
 
-    schedule = []
-    cursor = t_start
-    for tok, w, p in zip(raw_tokens, weights, pauses):
-        dur = active_dur * (w / total_w)
-        is_sp = tok.isspace()
-        end_t = cursor + (max(0.001, dur) if is_sp else max(0.012, dur))
-        schedule.append({
-            "text": tok,
-            "start": cursor,
-            "end": end_t,
-            "is_space": is_sp,
-        })
-        cursor = end_t + active_dur * (p / total_w)
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._position = 0.0
+        self._duration = 0.0
+        self._accent_hex = "#38bdf8"
+        self._hovered = False
+        self._dragging = False
+        self._drag_ratio = 0.0
+        self.setFixedHeight(8)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
 
-    # Guarantee total sweep never overflows active_dur even on ultra-fast 12+ syl/s rap bars
-    if schedule and schedule[-1]["end"] > t_start + active_dur + 1e-6:
-        actual_span = schedule[-1]["end"] - t_start
-        if actual_span > 1e-6:
-            ratio = active_dur / actual_span
-            for item in schedule:
-                item["start"] = t_start + (item["start"] - t_start) * ratio
-                item["end"] = t_start + (item["end"] - t_start) * ratio
+    def set_accent(self, accent_hex: str) -> None:
+        if accent_hex and accent_hex != self._accent_hex:
+            self._accent_hex = accent_hex
+            self.update()
 
-    return schedule
+    def set_progress(self, position_sec: float, duration_sec: float) -> None:
+        if self._dragging:
+            return
+        pos = max(0.0, float(position_sec or 0.0))
+        dur = max(0.0, float(duration_sec or 0.0))
+        if abs(pos - self._position) >= 0.08 or abs(dur - self._duration) >= 0.5:
+            self._position = pos
+            self._duration = dur
+            self.update()
+
+    def _x_to_ratio(self, x: float) -> float:
+        w = max(1.0, float(self.width()))
+        return max(0.0, min(1.0, x / w))
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._duration > 1.0:
+            self._dragging = True
+            self._drag_ratio = self._x_to_ratio(event.position().x())
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._drag_ratio = self._x_to_ratio(event.position().x())
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            ratio = self._x_to_ratio(event.position().x())
+            target = ratio * self._duration
+            self._position = target
+            self.update()
+            self.seek_requested.emit(target)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        h = float(self.height())
+        bar_h = 4.0 if (self._hovered or self._dragging) else 2.2
+        y = h - bar_h - 1.0
+
+        # Subtle background track
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 42 if not self._hovered else 72))
+        painter.drawRoundedRect(QRectF(0.0, y, w, bar_h), bar_h / 2.0, bar_h / 2.0)
+
+        ratio = self._drag_ratio if self._dragging else (
+            max(0.0, min(1.0, self._position / self._duration)) if self._duration > 0.5 else 0.0
+        )
+        fill_w = w * ratio
+        if fill_w > 0.5:
+            acc = QColor(self._accent_hex)
+            if not acc.isValid():
+                acc = QColor("#38bdf8")
+            painter.setBrush(acc)
+            painter.drawRoundedRect(QRectF(0.0, y, fill_w, bar_h), bar_h / 2.0, bar_h / 2.0)
+
+            if self._hovered or self._dragging:
+                r = 3.8
+                kx = max(r, min(w - r, fill_w))
+                painter.setBrush(QColor("#ffffff"))
+                painter.drawEllipse(QRectF(kx - r, y + bar_h / 2.0 - r, r * 2.0, r * 2.0))
+
+        painter.end()
 
 
 class ModeDropdownButton(QPushButton):
@@ -336,6 +571,9 @@ class KaraokeLyricWidget(QWidget):
 
         self._text = ""
         self._schedule = []
+        self._has_word_timestamps = False
+        self._line_start = 0.0
+        self._line_end = 0.0
         self._playback_time = 0.0
         self._align_progress = 0.0  # 0.0 = Left, 1.0 = Center
         self._is_intro = False
@@ -370,9 +608,19 @@ class KaraokeLyricWidget(QWidget):
             self._align_progress = p
             self.update()
 
+    @property
+    def render_mode(self) -> str:
+        """Returns 'intro', 'word' (true Enhanced LRC word timestamps), or 'line_gradient' (line-only LRC)."""
+        if self._is_intro:
+            return "intro"
+        return "word" if self._has_word_timestamps else "line_gradient"
+
     def set_static_text(self, text: str):
         self._text = (text or "").strip()
         self._schedule = []
+        self._has_word_timestamps = False
+        self._line_start = 0.0
+        self._line_end = 0.0
         self._is_intro = True
         self._rows_cache = None
         self._recompute_min_height()
@@ -382,19 +630,34 @@ class KaraokeLyricWidget(QWidget):
         if not lines or idx < 0 or idx >= len(lines):
             self._text = placeholder_text or "... (Nhạc dạo đầu) ..."
             self._schedule = []
+            self._has_word_timestamps = False
+            self._line_start = 0.0
+            self._line_end = 0.0
             self._is_intro = True
         else:
-            self._text = (lines[idx].get("text") or "").strip()
+            line = lines[idx]
+            self._text = (line.get("text") or "").strip()
+            self._has_word_timestamps = has_explicit_word_timestamps(line)
+            self._line_start, self._line_end = compute_line_time_span(lines, idx)
             self._schedule = build_karaoke_word_schedule(lines, idx)
             self._is_intro = False
         self._rows_cache = None
         self._recompute_min_height()
         self.update()
 
-    def set_playback_time(self, t_sec: float):
-        if abs(t_sec - self._playback_time) >= 0.008:
+    def set_playback_time(self, t_sec: float) -> None:
+        if self._is_intro or not self._schedule:
             self._playback_time = t_sec
-            self.update()
+            return
+        if abs(t_sec - self._playback_time) < 0.008:
+            return
+        first_start = self._schedule[0]["start"] if self._has_word_timestamps else self._line_start
+        last_end = self._schedule[-1]["end"] if self._has_word_timestamps else self._line_end
+        prev_t = self._playback_time
+        self._playback_time = t_sec
+        if (prev_t <= first_start and t_sec <= first_start) or (prev_t >= last_end and t_sec >= last_end):
+            return
+        self.update()
 
     def _make_font(self, px: int = None) -> QFont:
         f = QFont()
@@ -502,6 +765,12 @@ class KaraokeLyricWidget(QWidget):
         ascent = fm.ascent()
         t_now = self._playback_time
 
+        # Smooth line-level gradient progress across all wrapped rows when source lacks word-level timestamps
+        total_line_w = max(1.0, sum(r["width"] for r in rows))
+        line_span = max(0.05, self._line_end - self._line_start)
+        line_prog = max(0.0, min(1.0, (t_now - self._line_start) / line_span))
+        cum_w = 0.0
+
         for r_idx, row in enumerate(rows):
             row_w = row["width"]
             # Continuous horizontal alignment: 0.0 = Left (x=4), 1.0 = Exact Center ((w - row_w) / 2)
@@ -517,6 +786,51 @@ class KaraokeLyricWidget(QWidget):
                     painter.drawText(int(round(offset_x + it["x"])), int(round(baseline)), it["text"])
                 continue
 
+            if not self._has_word_timestamps:
+                # Line-only LRC: silky horizontal QLinearGradient sweep across the entire line
+                row_text = "".join(it["text"] for it in row["items"])
+                row_start_p = cum_w / total_line_w
+                row_end_p = (cum_w + row_w) / total_line_w
+                cum_w += row_w
+
+                if not row_text:
+                    continue
+
+                if line_prog >= row_end_p:
+                    painter.setPen(QColor(0, 0, 0, 175))
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)):
+                        painter.drawText(int(round(offset_x)) + dx, int(round(baseline)) + dy, row_text)
+                    painter.setPen(self._lit_color)
+                    painter.drawText(int(round(offset_x)), int(round(baseline)), row_text)
+                elif line_prog <= row_start_p:
+                    painter.setPen(QColor(0, 0, 0, 145))
+                    painter.drawText(int(round(offset_x)) + 1, int(round(baseline)) + 1, row_text)
+                    painter.setPen(self._dim_color)
+                    painter.drawText(int(round(offset_x)), int(round(baseline)), row_text)
+                else:
+                    local_frac = max(0.0, min(1.0, (line_prog - row_start_p) / max(1e-5, row_end_p - row_start_p)))
+                    feather = min(28.0, max(12.0, row_w * 0.09))
+                    grad_x0 = offset_x
+                    grad_x1 = offset_x + max(1.0, row_w)
+                    edge_x = grad_x0 + row_w * local_frac
+
+                    # Crisp subtle outline across entire row for guaranteed contrast over bright backgrounds
+                    painter.setPen(QColor(0, 0, 0, 165))
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        painter.drawText(int(round(offset_x)) + dx, int(round(baseline)) + dy, row_text)
+
+                    grad = QLinearGradient(grad_x0, 0.0, grad_x1, 0.0)
+                    stop_lit = max(0.0, min(1.0, (edge_x - feather - grad_x0) / max(1.0, row_w)))
+                    stop_dim = max(stop_lit + 0.001, min(1.0, (edge_x + feather - grad_x0) / max(1.0, row_w)))
+                    grad.setColorAt(0.0, self._lit_color)
+                    grad.setColorAt(stop_lit, self._lit_color)
+                    grad.setColorAt(min(1.0, stop_dim), self._dim_color)
+                    grad.setColorAt(1.0, self._dim_color)
+                    painter.setPen(QPen(QBrush(grad), 0))
+                    painter.drawText(int(round(offset_x)), int(round(baseline)), row_text)
+                continue
+
+            # True word-level Enhanced LRC timestamps -> exact word-by-word highlight!
             for it in row["items"]:
                 tx = offset_x + it["x"]
                 tw = it["w"]
@@ -525,30 +839,29 @@ class KaraokeLyricWidget(QWidget):
                     continue
 
                 if t_now >= it["end"]:
-                    # Fully sung -> glowing bright active color!
-                    painter.setPen(QColor(0, 0, 0, 95))
-                    painter.drawText(int(round(tx)) + 1, int(round(baseline)) + 1, txt)
+                    painter.setPen(QColor(0, 0, 0, 175))
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        painter.drawText(int(round(tx)) + dx, int(round(baseline)) + dy, txt)
                     painter.setPen(self._lit_color)
                     painter.drawText(int(round(tx)), int(round(baseline)), txt)
                 elif t_now <= it["start"]:
-                    # Not sung yet -> soft dimmed text
+                    painter.setPen(QColor(0, 0, 0, 140))
+                    painter.drawText(int(round(tx)) + 1, int(round(baseline)) + 1, txt)
                     painter.setPen(self._dim_color)
                     painter.drawText(int(round(tx)), int(round(baseline)), txt)
                 else:
-                    # Currently singing -> pixel-accurate left-to-right wipe!
                     span = max(0.015, it["end"] - it["start"])
                     frac = max(0.0, min(1.0, (t_now - it["start"]) / span))
                     split_x = tx + tw * frac
 
-                    # 1. Draw dim unsung base
+                    painter.setPen(QColor(0, 0, 0, 155))
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        painter.drawText(int(round(tx)) + dx, int(round(baseline)) + dy, txt)
                     painter.setPen(self._dim_color)
                     painter.drawText(int(round(tx)), int(round(baseline)), txt)
 
-                    # 2. Clip to [tx .. split_x] and draw glowing lit sweep!
                     painter.save()
                     painter.setClipRect(QRectF(tx - 1.0, row_top - 4.0, max(0.0, split_x - tx + 1.0), line_h + 8.0))
-                    painter.setPen(QColor(0, 0, 0, 95))
-                    painter.drawText(int(round(tx)) + 1, int(round(baseline)) + 1, txt)
                     painter.setPen(self._lit_color)
                     painter.drawText(int(round(tx)), int(round(baseline)), txt)
                     painter.restore()
@@ -720,23 +1033,31 @@ class SplitTransitionStage(QWidget):
 
 class SongTitleOverlay(QWidget):
     """
-    Floating animated song title label:
-    - Sits centered directly underneath the Video frame whenever Video is visible.
-    - Smoothly glides (60 FPS OutCubic) up to Top-Center above the lyrics whenever Video is hidden
-      (Mode 2 Lyric-Only or Mode 3 Karaoke with Video OFF).
+    Floating animated song title label ('Tên bài — Ca sĩ'):
+    - Smoothly glides between Under-Video and Top-Center.
+    - Auto-scrolls horizontally (marquee) whenever cleaned title exceeds available width,
+      and pauses marquee timer cleanly when text fits to save CPU.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._text = "Đang chờ phát nhạc..."
         self._accent_hex = "#38bdf8"
-        self._font_px = 13
-        self._icon_pix = IconFactory.create_pixmap("music", "#ffffff", 13)
+        self._font_px = 12
+        self._icon_pix = IconFactory.create_pixmap("music", "#ffffff", 12)
         self._animating = False
         self._start_rect = QRect()
         self._target_rect = QRect()
         self._anim_step = 0
-        self._anim_total_steps = 20  # ~320ms at 16ms/frame (~60 FPS)
+        self._anim_total_steps = 20
+
+        # Marquee auto-scroll state (runs at ~30fps ONLY when title overflows!)
+        self._marquee_offset = 0.0
+        self._marquee_pause_ticks = 45  # ~1.5s initial pause before scrolling
+        self._marquee_gap = 46.0
+        self._marquee_timer = QTimer(self)
+        self._marquee_timer.setInterval(33)
+        self._marquee_timer.timeout.connect(self._tick_marquee)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -745,6 +1066,55 @@ class SongTitleOverlay(QWidget):
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._tick_anim)
 
+    def _make_title_font(self) -> QFont:
+        font = QFont()
+        font.setFamilies([
+            "Segoe UI", "Yu Gothic UI", "Meiryo UI",
+            "Malgun Gothic", "Microsoft YaHei UI", "Leelawadee UI"
+        ])
+        font.setPixelSize(self._font_px)
+        font.setBold(True)
+        return font
+
+    def _update_marquee_state(self) -> None:
+        if not self._text or self.width() <= 24 or not self.isVisible():
+            self._marquee_timer.stop()
+            self._marquee_offset = 0.0
+            return
+        fm = QFontMetrics(self._make_title_font())
+        icon_w = self._icon_pix.width() if not self._icon_pix.isNull() else 0
+        avail_w = max(20, self.width() - icon_w - 16)
+        text_w = fm.horizontalAdvance(self._text)
+        if text_w > avail_w + 4:
+            if not self._marquee_timer.isActive():
+                self._marquee_timer.start()
+        else:
+            self._marquee_timer.stop()
+            self._marquee_offset = 0.0
+
+    def _tick_marquee(self) -> None:
+        if not self.isVisible() or not self._text:
+            self._marquee_timer.stop()
+            return
+        if self._marquee_pause_ticks > 0:
+            self._marquee_pause_ticks -= 1
+            return
+        fm = QFontMetrics(self._make_title_font())
+        icon_w = self._icon_pix.width() if not self._icon_pix.isNull() else 0
+        avail_w = max(20, self.width() - icon_w - 16)
+        text_w = float(fm.horizontalAdvance(self._text))
+        if text_w <= avail_w + 4:
+            self._marquee_offset = 0.0
+            self._marquee_timer.stop()
+            self.update()
+            return
+        loop_w = text_w + self._marquee_gap
+        self._marquee_offset += 1.25  # ~38 px/sec smooth scroll
+        if self._marquee_offset >= loop_w:
+            self._marquee_offset = 0.0
+            self._marquee_pause_ticks = 45
+        self.update()
+
     def text(self) -> str:
         return self._text
 
@@ -752,15 +1122,31 @@ class SongTitleOverlay(QWidget):
         text = text or ""
         if text != self._text:
             self._text = text
+            self._marquee_offset = 0.0
+            self._marquee_pause_ticks = 45
+            self._update_marquee_state()
             self.update()
 
-    def set_theme(self, accent_hex: str = "#38bdf8", font_px: int = 13):
+    def set_theme(self, accent_hex: str = "#38bdf8", font_px: int = 12):
         changed = (accent_hex != self._accent_hex) or (font_px != self._font_px)
         self._accent_hex = accent_hex or "#38bdf8"
-        self._font_px = max(11, int(font_px))
+        self._font_px = max(10, int(font_px))
         if changed:
-            self._icon_pix = IconFactory.create_pixmap("music", self._accent_hex, max(12, self._font_px))
+            self._icon_pix = IconFactory.create_pixmap("music", self._accent_hex, max(11, self._font_px))
+            self._update_marquee_state()
             self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_marquee_state()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_marquee_state()
+
+    def hideEvent(self, event):
+        self._marquee_timer.stop()
+        super().hideEvent(event)
 
     def move_to_rect(self, target: QRect, animate: bool = False):
         if target.width() <= 4 or target.height() <= 4:
@@ -770,6 +1156,7 @@ class SongTitleOverlay(QWidget):
             self._anim_timer.stop()
             self._animating = False
             self.setGeometry(target)
+            self._update_marquee_state()
             self.update()
             return
 
@@ -797,6 +1184,7 @@ class SongTitleOverlay(QWidget):
             self._anim_timer.stop()
             self._animating = False
             self.setGeometry(self._target_rect)
+            self._update_marquee_state()
             self.update()
 
     def paintEvent(self, event):
@@ -806,13 +1194,7 @@ class SongTitleOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        font = QFont()
-        font.setFamilies([
-            "Segoe UI", "Yu Gothic UI", "Meiryo UI",
-            "Malgun Gothic", "Microsoft YaHei UI", "Leelawadee UI"
-        ])
-        font.setPixelSize(self._font_px)
-        font.setBold(True)
+        font = self._make_title_font()
         painter.setFont(font)
         fm = QFontMetrics(font)
 
@@ -822,24 +1204,39 @@ class SongTitleOverlay(QWidget):
         icon_h = self._icon_pix.height() if not self._icon_pix.isNull() else 0
         gap = 6 if icon_w > 0 else 0
 
-        max_text_w = max(24, w - icon_w - gap - 8)
-        elided = fm.elidedText(self._text, Qt.TextElideMode.ElideRight, max_text_w)
-        text_w = fm.horizontalAdvance(elided)
-        total_w = icon_w + gap + text_w
-
-        start_x = max(4.0, (w - total_w) / 2.0)
+        avail_w = max(24, w - icon_w - gap - 10)
+        text_w = fm.horizontalAdvance(self._text)
         baseline = (h + fm.ascent() - fm.descent()) / 2.0
-
-        if icon_w > 0:
-            iy = int(round((h - icon_h) / 2.0))
-            painter.drawPixmap(int(round(start_x)), iy, self._icon_pix)
-
-        tx = int(round(start_x + icon_w + gap))
         by = int(round(baseline))
 
-        # Crisp dark shadow for legibility over any blurred backdrop
-        painter.setPen(QColor(0, 0, 0, 125))
-        painter.drawText(tx + 1, by + 1, elided)
-        painter.setPen(QColor(255, 255, 255, 242))
-        painter.drawText(tx, by, elided)
+        if text_w <= avail_w + 4:
+            total_w = icon_w + gap + text_w
+            start_x = max(4.0, (w - total_w) / 2.0)
+            if icon_w > 0:
+                painter.drawPixmap(int(round(start_x)), int(round((h - icon_h) / 2.0)), self._icon_pix)
+            tx = int(round(start_x + icon_w + gap))
+            painter.setPen(QColor(0, 0, 0, 165))
+            painter.drawText(tx + 1, by + 1, self._text)
+            painter.setPen(QColor(255, 255, 255, 238))
+            painter.drawText(tx, by, self._text)
+        else:
+            # Smooth scrolling marquee inside clipped viewport beside music icon
+            start_x = 5.0
+            if icon_w > 0:
+                painter.drawPixmap(int(round(start_x)), int(round((h - icon_h) / 2.0)), self._icon_pix)
+            clip_x = int(round(start_x + icon_w + gap))
+            clip_w = max(20, w - clip_x - 5)
+            painter.save()
+            painter.setClipRect(QRect(clip_x, 0, clip_w, h))
+            loop_w = text_w + self._marquee_gap
+            x1 = int(round(clip_x - self._marquee_offset))
+            x2 = int(round(x1 + loop_w))
+            painter.setPen(QColor(0, 0, 0, 165))
+            painter.drawText(x1 + 1, by + 1, self._text)
+            painter.drawText(x2 + 1, by + 1, self._text)
+            painter.setPen(QColor(255, 255, 255, 238))
+            painter.drawText(x1, by, self._text)
+            painter.drawText(x2, by, self._text)
+            painter.restore()
+
         painter.end()

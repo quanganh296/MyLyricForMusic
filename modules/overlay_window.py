@@ -1,16 +1,19 @@
+import bisect
 import ctypes
 from ctypes import wintypes
 import os
 import random
 import sys
 import time
+from typing import Dict, List, Optional
 import requests
 from modules.qt_compat import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QGraphicsDropShadowEffect, QFrame, Qt, QPoint, QTimer, Signal, QThread,
+    QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QFrame, QMenu, Qt, QPoint,
+    QTimer, Signal, QThread, QPropertyAnimation, QEasingCurve,
     QColor, QFont, QFontMetrics, QCursor, QSizeGrip, QSlider, QIcon,
     QPainter, QPainterPath, QPen, QPixmap, QRectF, QRect, QSize, QSizePolicy,
-    QUrl, QMediaPlayer, QAudioOutput, MULTIMEDIA_AVAILABLE
+    QUrl, QMediaPlayer, QAudioOutput, MULTIMEDIA_AVAILABLE, QKeySequence, QShortcut
 )
 from modules.icon_factory import IconFactory
 try:
@@ -19,8 +22,170 @@ except ImportError:
     from PySide6.QtCore import QAbstractNativeEventFilter
 
 
+_WM_ENTERSIZEMOVE = 0x0231
+_WM_EXITSIZEMOVE = 0x0232
+_WM_HOTKEY = 0x0312
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_NOREPEAT = 0x4000
+_VK_LEFT = 0x25
+_VK_RIGHT = 0x27
+_VK_DOWN = 0x28
+_VK_G = 0x47
+_HK_OFFSET_MINUS = 101   # Ctrl+Alt+Shift+Left  (-50ms, conflict-free with Intel GPU & AltGr)
+_HK_OFFSET_PLUS = 102    # Ctrl+Alt+Shift+Right (+50ms, conflict-free with Intel GPU & AltGr)
+_HK_OFFSET_RESET = 103   # Ctrl+Alt+Shift+Down  (reset 0ms, conflict-free with AltGr)
+_HK_GHOST_TOGGLE = 104   # Ctrl+Alt+Shift+G     (toggle Ghost Mode click-through lock)
+
+
+UI_PRESETS: Dict[str, Dict] = {
+    "minimal": {
+        "ui_preset": "minimal",
+        "display_mode": 2,
+        "line_mode": 0,
+        "always_show_controls": False,
+        "bg_opacity": 0.68,
+        "acrylic_enabled": True,
+        "acrylic_tint_alpha": 0.52,
+        "dock_mode": "off",
+        "enable_translation": False,
+    },
+    "standard": {
+        "ui_preset": "standard",
+        "display_mode": 2,
+        "line_mode": 1,
+        "always_show_controls": False,
+        "bg_opacity": 0.78,
+        "acrylic_enabled": True,
+        "acrylic_tint_alpha": 0.58,
+        "dock_mode": "off",
+        "enable_translation": True,
+    },
+    "full": {
+        "ui_preset": "full",
+        "display_mode": 1,
+        "line_mode": 2,
+        "always_show_controls": True,
+        "bg_opacity": 0.88,
+        "acrylic_enabled": True,
+        "acrylic_tint_alpha": 0.62,
+        "dock_mode": "off",
+        "enable_translation": True,
+    },
+}
+
+
+def apply_ui_preset(settings: Dict, preset_name: str) -> Dict:
+    """Pure, unit-testable helper applying Minimal / Standard / Full UI preset to a settings copy."""
+    key = (preset_name or "standard").strip().lower()
+    preset = UI_PRESETS.get(key, UI_PRESETS["standard"])
+    merged = dict(settings or {})
+    merged.update(preset)
+    return merged
+
+
+class TrackGenerationTracker:
+    """
+    Pure, unit-testable race-condition guard for rapid track changes.
+    Assigns a monotonically increasing generation ID per track change, holds the debounced
+    pending fetch payload until title+duration settle, and rejects any async result from
+    older generations.
+    """
+
+    def __init__(self, debounce_ms: int = 400):
+        self.debounce_ms: int = max(0, int(debounce_ms))
+        self.generation: int = 0
+        self.pending: Optional[Dict] = None
+
+    def begin_track(
+        self,
+        title: str,
+        artist: str = "",
+        duration: float = 0.0,
+        video_id: str = "",
+    ) -> int:
+        self.generation += 1
+        self.pending = {
+            "gen": self.generation,
+            "title": (title or "").strip(),
+            "artist": (artist or "").strip(),
+            "duration": float(duration or 0.0),
+            "video_id": (video_id or "").strip(),
+        }
+        return self.generation
+
+    def update_pending_duration(self, title: str, duration: float) -> bool:
+        if not self.pending or float(duration or 0.0) <= 20.0:
+            return False
+        if self.pending.get("title") != (title or "").strip():
+            return False
+        prev_dur = float(self.pending.get("duration") or 0.0)
+        if abs(prev_dur - float(duration)) >= 2.0:
+            self.pending["duration"] = float(duration)
+            return True
+        return False
+
+    def consume_pending(self, expected_gen: Optional[int] = None) -> Optional[Dict]:
+        if not self.pending:
+            return None
+        if expected_gen is not None and self.pending.get("gen") != expected_gen:
+            return None
+        if self.pending.get("gen") != self.generation:
+            self.pending = None
+            return None
+        payload = self.pending
+        self.pending = None
+        return payload
+
+    def accept_result(self, gen: int) -> bool:
+        """Returns True ONLY if async result belongs to the currently active track generation."""
+        return int(gen) == self.generation
+
+    def cancel_all(self) -> int:
+        self.generation += 1
+        self.pending = None
+        return self.generation
+
+
+def find_active_line_index(line_times: List[float], current_time: float, lookahead_sec: float = 0.0) -> int:
+    """
+    O(log N) binary search (bisect) for the active lyric line index with configurable lookahead.
+    Returns -1 before the first line timestamp (after accounting for lookahead).
+    """
+    if not line_times:
+        return -1
+    probe = float(current_time) + max(0.0, float(lookahead_sec))
+    idx = bisect.bisect_right(line_times, probe) - 1
+    return idx if idx >= 0 else -1
+
+
+def resolve_device_offset_ms(device_offsets: Optional[Dict], device_key: str) -> int:
+    """Safely extracts the per-audio-device sync offset (in ms) from settings['device_offsets_ms']."""
+    if not isinstance(device_offsets, dict) or not device_key:
+        return 0
+    entry = device_offsets.get(device_key)
+    if entry is None:
+        return 0
+    try:
+        raw_ms = entry.get("offset_ms", 0) if isinstance(entry, dict) else entry
+        val = int(round(float(raw_ms or 0)))
+        return max(-2000, min(2000, val))
+    except Exception:
+        return 0
+
+
+def compute_effective_lyric_time(
+    local_pos: float,
+    track_offset_sec: float = 0.0,
+    device_offset_ms: int = 0,
+) -> float:
+    """Combines local playback position with per-track offset (s) and active audio-device offset (ms)."""
+    return float(local_pos) + float(track_offset_sec) + (float(device_offset_ms) / 1000.0)
+
+
 class _WinMoveResizeEventFilter(QAbstractNativeEventFilter):
-    """Safely listens for Win32 WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE without overriding QWidget.nativeEvent."""
+    """Safely handles Win32 WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE & WM_HOTKEY without overriding QWidget.nativeEvent."""
 
     def __init__(self, window):
         super().__init__()
@@ -30,13 +195,17 @@ class _WinMoveResizeEventFilter(QAbstractNativeEventFilter):
         try:
             if bytes(eventType) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                 win = self._window
-                if win is not None and win.isVisible():
+                if win is not None:
                     msg = wintypes.MSG.from_address(int(message))
                     if msg.hWnd == int(win.winId()):
-                        if msg.message == 0x0231:  # WM_ENTERSIZEMOVE
-                            win._begin_move_resize_lock()
-                        elif msg.message == 0x0232:  # WM_EXITSIZEMOVE
-                            win._end_move_resize_lock()
+                        if msg.message == _WM_HOTKEY:
+                            win._on_global_hotkey(int(msg.wParam))
+                            return True, 0
+                        if win.isVisible():
+                            if msg.message == _WM_ENTERSIZEMOVE:
+                                win._begin_move_resize_lock()
+                            elif msg.message == _WM_EXITSIZEMOVE:
+                                win._end_move_resize_lock()
         except Exception:
             pass
         return False, 0
@@ -46,14 +215,32 @@ from modules.video_player import RoundedVideoDisplay
 from modules.lyrics_translator import TranslationWorker, has_non_latin_script
 from modules.version import APP_VERSION
 from modules.i18n import tr
-from modules.karaoke_widgets import ModeDropdownButton, KaraokeLyricWidget, SplitTransitionStage, SongTitleOverlay
+from modules.karaoke_widgets import (
+    ModeDropdownButton, SegmentedModeSwitch, OutlinedLyricLabel, ThinSeekBar,
+    KaraokeLyricWidget, SplitTransitionStage, SongTitleOverlay
+)
 from modules.audio_output_popup import ClickableAudioPill, AudioOutputPopup
-from modules.media_listener import MediaState
+from modules.media_listener import MediaState, PlaybackClock, is_browser_junk_title, is_youtube_ad_or_non_music
+from modules.lyrics_provider import parse_track_metadata, format_clean_display_title
 from modules.playlist_manager import PlaylistStreamWorker
+from modules.wrong_lyrics_dialog import WrongLyricsDialog
+from modules.win_effects import (
+    apply_acrylic_blur,
+    set_click_through,
+    is_other_app_fullscreen,
+    make_monitor_key,
+    save_monitor_geometry,
+    load_monitor_geometry,
+    clamp_rect_to_bounds,
+)
 
 
 class ThemedGlassFrame(QFrame):
-    """Main overlay container that paints either a cached blurred video backdrop (Mode 1) or dark glass (Mode 2)."""
+    """
+    Main overlay container painting either a cached blurred video backdrop (blended with
+    adjustable dark scrim) or translucent tinted glass designed to pair cleanly with real
+    Windows DWM Acrylic blur behind the window.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -63,6 +250,21 @@ class ThemedGlassFrame(QFrame):
         self.use_blurred_bg = False
         self.corner_radius = 14.0
         self.border_qcolor = QColor(255, 255, 255, 45)
+        self.scrim_rgb = (15, 23, 42)
+        self.scrim_alpha = 0.58
+        self.acrylic_active = False
+
+    def set_acrylic_style(self, scrim_rgb=None, scrim_alpha: float = 0.58, acrylic_active: bool = False):
+        rgb = tuple(scrim_rgb) if (isinstance(scrim_rgb, (list, tuple)) and len(scrim_rgb) == 3) else (15, 23, 42)
+        alpha = max(0.35, min(0.85, float(scrim_alpha or 0.58)))
+        changed = (rgb != self.scrim_rgb) or (abs(alpha - self.scrim_alpha) > 0.005) or (bool(acrylic_active) != self.acrylic_active)
+        self.scrim_rgb = rgb
+        self.scrim_alpha = alpha
+        self.acrylic_active = bool(acrylic_active)
+        if changed:
+            self._cached_bg = QPixmap()
+            self._cached_size = None
+            self.update()
 
     def set_blurred_background(self, pixmap: QPixmap, border_hex: str = None):
         self.bg_pixmap = pixmap if pixmap else QPixmap()
@@ -92,7 +294,6 @@ class ThemedGlassFrame(QFrame):
         if self.bg_pixmap.isNull() or w <= 0 or h <= 0:
             self._cached_bg = QPixmap()
             return
-        # Pre-render scaled, cropped, rounded background ONCE per size/song change!
         out = QPixmap(w, h)
         out.fill(Qt.GlobalColor.transparent)
         p = QPainter(out)
@@ -105,6 +306,10 @@ class ThemedGlassFrame(QFrame):
             clip.addRoundedRect(rect, self.corner_radius, self.corner_radius)
             p.setClipPath(clip)
 
+        # When DWM Acrylic is active behind the window, paint artwork slightly translucent so real blur shines through!
+        if self.acrylic_active:
+            p.setOpacity(0.76)
+
         scaled = self.bg_pixmap.scaled(
             w, h,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
@@ -113,6 +318,11 @@ class ThemedGlassFrame(QFrame):
         sx = (scaled.width() - w) // 2
         sy = (scaled.height() - h) // 2
         p.drawPixmap(0, 0, scaled, sx, sy, w, h)
+
+        # Subtle dark contrast scrim so lyrics stay legible even over bright album art
+        p.setOpacity(1.0)
+        scrim_a = int(round(max(0.18, min(0.55, self.scrim_alpha * 0.45)) * 255))
+        p.fillRect(rect, QColor(self.scrim_rgb[0], self.scrim_rgb[1], self.scrim_rgb[2], scrim_a))
 
         if self.corner_radius > 0:
             p.setClipping(False)
@@ -125,14 +335,29 @@ class ThemedGlassFrame(QFrame):
         self._cached_size = (w, h)
 
     def paintEvent(self, event):
+        w, h = self.width(), self.height()
         if self.use_blurred_bg and not self.bg_pixmap.isNull():
-            w, h = self.width(), self.height()
             self._ensure_cached_bg(w, h)
             if not self._cached_bg.isNull():
                 painter = QPainter(self)
                 painter.drawPixmap(0, 0, self._cached_bg)
                 painter.end()
                 return
+
+        if w > 0 and h > 0:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            # When DWM Acrylic is active, DWM already applies the dark tint; add a light tinted veil + crisp border
+            fill_a = int(round((0.28 if self.acrylic_active else self.scrim_alpha) * 255))
+            painter.setBrush(QColor(self.scrim_rgb[0], self.scrim_rgb[1], self.scrim_rgb[2], fill_a))
+            painter.setPen(self.border_qcolor if self.corner_radius > 0 else Qt.PenStyle.NoPen)
+            if self.corner_radius > 0:
+                painter.drawRoundedRect(rect, self.corner_radius, self.corner_radius)
+            else:
+                painter.drawRect(rect)
+            painter.end()
+            return
 
         super().paintEvent(event)
 
@@ -404,7 +629,17 @@ class LyricFetchWorker(QThread):
     """Non-blocking background worker for lyrics_provider.fetch_lyrics() so GUI NEVER freezes on track switches."""
     fetched = Signal(int, str, str, float, bool, object)  # track_gen, title, artist, duration, is_recheck, lyrics_data
 
-    def __init__(self, provider, track_gen: int, title: str, artist: str, duration: float, is_recheck: bool = False):
+    def __init__(
+        self,
+        provider,
+        track_gen: int,
+        title: str,
+        artist: str,
+        duration: float,
+        is_recheck: bool = False,
+        video_id: str = "",
+        ytdlp_meta: Optional[Dict] = None,
+    ):
         super().__init__()
         self.provider = provider
         self.track_gen = track_gen
@@ -412,6 +647,8 @@ class LyricFetchWorker(QThread):
         self.artist = artist
         self.duration = float(duration or 0.0)
         self.is_recheck = is_recheck
+        self.video_id = (video_id or "").strip()
+        self.ytdlp_meta = dict(ytdlp_meta) if isinstance(ytdlp_meta, dict) else None
         self._cancelled = False
 
     def cancel(self):
@@ -422,7 +659,13 @@ class LyricFetchWorker(QThread):
             return
         data = None
         try:
-            data = self.provider.fetch_lyrics(self.title, self.artist, duration=self.duration)
+            data = self.provider.fetch_lyrics(
+                self.title,
+                self.artist,
+                duration=self.duration,
+                video_id=self.video_id,
+                ytdlp_meta=self.ytdlp_meta,
+            )
         except Exception as e:
             print(f"[LyricFetchWorker Error] {e}")
         if not self._cancelled:
@@ -437,6 +680,7 @@ class LyricOverlayWindow(QWidget):
     settings_autosave = Signal(dict)
     backdrop_updated = Signal(object, dict)
     playlist_state_changed = Signal(dict)
+    visibility_changed = Signal(bool)
 
     BORDER_MARGIN = 8  # Pixel margin for edge resize cursor detection
 
@@ -471,6 +715,35 @@ class LyricOverlayWindow(QWidget):
         self._native_move_filter = None
         self._pending_yt_intro_sec = 0.0
         self._is_bt_output_active = False
+        self.playback_clock = PlaybackClock(slew_threshold_sec=0.20, slew_rate=0.35)
+        self._lyric_line_times: List[float] = []
+        self._active_device_key: str = "default"
+        self._active_device_name: str = ""
+        self._debug_overlay_visible: bool = False
+        self._hotkeys_registered = set()
+        self._track_offset_user_set: bool = False
+        self._last_applied_sync_offset: float = float(self.settings.get("sync_offset") or 0.0)
+
+        # Phase 3 UX state: hover-reveal controls, Ghost mode, Pill/Dock mode, fullscreen auto-hide
+        self._is_hovered: bool = False
+        self._controls_visible: bool = bool(self.settings.get("always_show_controls", False))
+        self._more_menu_open: bool = False
+        self._dock_mode: str = str(self.settings.get("dock_mode", "off") or "off").lower()
+        if self._dock_mode not in ("off", "top", "bottom"):
+            self._dock_mode = "off"
+        self._pre_dock_geom: Optional[QRect] = None
+        self._hidden_by_fullscreen: bool = False
+        self._acrylic_active: bool = False
+        self._ghost_active: bool = False
+        self._screen_signal_connected: bool = False
+        self._cur_vol_pct: int = 50
+        self._cur_vol_muted: bool = False
+        self._hover_hide_timer = QTimer(self)
+        self._hover_hide_timer.setSingleShot(True)
+        self._hover_hide_timer.timeout.connect(self._on_hover_idle_timeout)
+        self._fs_check_timer = QTimer(self)
+        self._fs_check_timer.setInterval(1200)
+        self._fs_check_timer.timeout.connect(self._check_other_app_fullscreen)
 
         self.current_media_state = None
         self.current_bt_state = None
@@ -479,6 +752,14 @@ class LyricOverlayWindow(QWidget):
         self.current_video_id = None
         self.current_thumb_bytes = None
         self._track_gen = 0
+        self._gen_tracker = TrackGenerationTracker(debounce_ms=400)
+        self._current_lyric_candidates: List[Dict] = []
+        self._resolved_ytdlp_meta: Optional[Dict] = None
+        self._ytdlp_meta_retried_gen = -1
+        self._wrong_lyrics_dialog = None
+        self._track_debounce_timer = QTimer(self)
+        self._track_debounce_timer.setSingleShot(True)
+        self._track_debounce_timer.timeout.connect(self._flush_debounced_lyric_fetch)
         self._current_video_req_key = None
         self._artwork_priority = 0  # 0=none, 1=valid GSMTC fallback, 2=YouTube HD artwork / video frame
         self._last_gsmtc_thumb_bytes = None
@@ -519,23 +800,34 @@ class LyricOverlayWindow(QWidget):
             self._pl_audio_output.setMuted(False)
             self._pl_audio_player.setAudioOutput(self._pl_audio_output)
             self._pl_audio_player.mediaStatusChanged.connect(self._on_pl_audio_status_changed)
+            self._pl_audio_player.playbackStateChanged.connect(self._on_pl_playback_state_changed)
             self._pl_audio_player.errorOccurred.connect(self._on_pl_audio_error)
 
         self.setup_window_flags()
         self.setup_ui()
+        self._refresh_active_audio_device()
         self.apply_settings(self.settings)
         self._apply_mode_layout(resize_window=False)
 
-        # Sync timer for high-frequency lyric, karaoke wipe & video updating (25ms in Karaoke Mode, 33ms otherwise)
-        self.sync_timer = QTimer(self)
-        self.sync_timer.timeout.connect(self.update_lyric_display)
-        self.sync_timer.start(25 if self.display_mode == 3 else 33)
+        # Ctrl+Shift+D toggles real-time sync telemetry Debug HUD
+        self._shortcut_debug = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
+        self._shortcut_debug.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._shortcut_debug.activated.connect(self.toggle_debug_overlay)
 
-        # Live Windows active audio output device & volume sync timer (450ms interval)
+        # Render timer (~60 FPS = 16ms) driven by anchored PlaybackClock; auto-stops when paused/idle to save CPU
+        self.sync_timer = QTimer(self)
+        self.sync_timer.setInterval(16)
+        self.sync_timer.timeout.connect(self.update_lyric_display)
+
+        # Live Windows active audio output device & volume sync timer (500ms active, 1500ms idle)
         self._last_vol_state = None
         self.vol_sync_timer = QTimer(self)
         self.vol_sync_timer.timeout.connect(self.sync_system_volume)
-        self.vol_sync_timer.start(450)
+        self._update_render_timer_state()
+        if self._dock_mode in ("top", "bottom"):
+            self.set_dock_mode(self._dock_mode, save=False)
+        self.set_controls_visible(bool(self.settings.get("always_show_controls", False)), animate=False)
+        self._fs_check_timer.start()
 
     def setup_window_flags(self):
         self.setWindowFlags(
@@ -553,6 +845,7 @@ class LyricOverlayWindow(QWidget):
             self.setWindowIcon(QIcon(ico_path))
 
     def closeEvent(self, event):
+        self._unregister_global_hotkeys()
         if getattr(self, "_native_move_filter", None) is not None:
             app_inst = QApplication.instance()
             if app_inst is not None:
@@ -565,6 +858,18 @@ class LyricOverlayWindow(QWidget):
             self.sync_timer.stop()
         if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
             self.vol_sync_timer.stop()
+        if hasattr(self, "_track_debounce_timer") and self._track_debounce_timer:
+            self._track_debounce_timer.stop()
+        if hasattr(self, "_hover_hide_timer") and self._hover_hide_timer:
+            self._hover_hide_timer.stop()
+        if hasattr(self, "_fs_check_timer") and self._fs_check_timer:
+            self._fs_check_timer.stop()
+        if getattr(self, "_wrong_lyrics_dialog", None) is not None:
+            try:
+                self._wrong_lyrics_dialog.close()
+            except Exception:
+                pass
+            self._wrong_lyrics_dialog = None
         if self.lyric_fetch_worker:
             self.lyric_fetch_worker.cancel()
             self.lyric_fetch_worker.wait(300)
@@ -617,6 +922,7 @@ class LyricOverlayWindow(QWidget):
 
         self.resize(init_w, init_h)
         self.move(self.settings.get("win_x", 350), self.settings.get("win_y", 120))
+        self._restore_monitor_geometry(mode=self.display_mode)
 
         # Outer Layout
         self.outer_layout = QVBoxLayout(self)
@@ -629,90 +935,63 @@ class LyricOverlayWindow(QWidget):
         self.shadow = None
 
         layout = QVBoxLayout(self.container)
-        layout.setContentsMargins(16, 10, 16, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 8, 14, 4)
+        layout.setSpacing(4)
+        self._container_layout = layout
 
         # ---------------------------------------------------------
-        # 1. Sleek Top Control & Mode Switcher Bar (Windows 11 Minimal Hover Style)
+        # 1. Decluttered Top Bar (Hover-Reveal by Default!)
+        #    Left: Segmented [Lyric | Karaoke | Video]
+        #    Right: Settings, Pin/Lock (Ghost), Overflow Menu "..."
         # ---------------------------------------------------------
-        self.top_bar = QHBoxLayout()
-        self.top_bar.setSpacing(3)
+        self.top_bar_widget = QWidget(self.container)
+        self.top_bar_widget.setMouseTracking(True)
+        tb_sp = self.top_bar_widget.sizePolicy()
+        tb_sp.setRetainSizeWhenHidden(True)
+        self.top_bar_widget.setSizePolicy(tb_sp)
+        self._top_opacity = QGraphicsOpacityEffect(self.top_bar_widget)
+        self._top_opacity.setOpacity(1.0)
+        self.top_bar_widget.setGraphicsEffect(self._top_opacity)
+        self._top_fade_anim = QPropertyAnimation(self._top_opacity, b"opacity", self)
+        self._top_fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self.top_bar = QHBoxLayout(self.top_bar_widget)
+        self.top_bar.setContentsMargins(0, 0, 0, 0)
+        self.top_bar.setSpacing(4)
+
+        # Left: Segmented Mode Switcher (Lyric | Karaoke | Video)
+        self.seg_mode = SegmentedModeSwitch(self.top_bar_widget)
+        self.seg_mode.mode_selected.connect(self.set_display_mode)
+        self.btn_mode_dropdown = self.seg_mode  # Compatibility alias
+        self.top_bar.addWidget(self.seg_mode)
         self.top_bar.addStretch(1)
 
-        # Single Dropdown Mode Switcher (Mode 1: Video | Mode 2: Lyric | Mode 3: Karaoke)
-        self.btn_mode_dropdown = ModeDropdownButton(self.container)
-        self.btn_mode_dropdown.mode_selected.connect(self.set_display_mode)
-        self.top_bar.addWidget(self.btn_mode_dropdown)
-
-        # Mode 2 Zoom Out / Zoom In Controls
-        self.btn_zoom_out = ToolbarIconButton("zoom_out", "#cbd5e1", "#ffffff")
-        self.btn_zoom_out.setToolTip("Thu nhỏ chữ & cửa sổ (Ctrl + Cuộn chuột xuống)")
-        self.btn_zoom_out.clicked.connect(lambda: self.zoom_lyrics(-2))
-
-        self.btn_zoom_in = ToolbarIconButton("zoom_in", "#cbd5e1", "#ffffff")
-        self.btn_zoom_in.setToolTip("Phóng to chữ & cửa sổ (Ctrl + Cuộn chuột lên)")
-        self.btn_zoom_in.clicked.connect(lambda: self.zoom_lyrics(2))
-
-        # Action Buttons (Borderless at rest, highlight on hover)
-        init_tr = bool(self.settings.get("enable_translation", True))
-        self.btn_translate = ToolbarIconButton("language", "#38bdf8" if init_tr else "#cbd5e1", "#7dd3fc" if init_tr else "#ffffff")
-        self.btn_translate.setToolTip("Bật / Tắt dịch lời bài hát (hiện bản dịch bên dưới lời gốc)")
-        self.btn_translate.clicked.connect(self.toggle_translation)
-
-        self.btn_playlist = ToolbarIconButton("playlist", "#cbd5e1", "#ffffff")
-        self.btn_playlist.setToolTip("Playlist YouTube — Thêm link playlist & phát nhạc trực tiếp")
-        self.btn_playlist.clicked.connect(self.request_playlist.emit)
-
-        self.btn_search = ToolbarIconButton("search", "#cbd5e1", "#ffffff")
-        self.btn_search.setToolTip("Tìm kiếm lời nhạc thủ công hoặc theo URL YouTube")
-        self.btn_search.clicked.connect(self.request_search.emit)
+        # Contextual 'Sai lời?' badge (highlighted when uncertain; also always in "..." menu)
+        self.btn_wrong_lyrics = QPushButton(tr(self._lang(), "btn_wrong_lyrics"))
+        self.btn_wrong_lyrics.setObjectName("WrongLyricsBtn")
+        self.btn_wrong_lyrics.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wrong_lyrics.setFixedHeight(22)
+        self.btn_wrong_lyrics.setToolTip(tr(self._lang(), "tip_wrong_lyrics"))
+        self.btn_wrong_lyrics.clicked.connect(self.open_wrong_lyrics_picker)
+        self.btn_wrong_lyrics.setVisible(False)
 
         self.btn_settings = ToolbarIconButton("settings", "#cbd5e1", "#ffffff")
-        self.btn_settings.setToolTip("Cài đặt giao diện, chế độ hiển thị, ngôn ngữ dịch & độ lệch thời gian")
+        self.btn_settings.setToolTip(tr(self._lang(), "tip_settings"))
         self.btn_settings.clicked.connect(self.request_settings.emit)
 
         self.btn_lock = ToolbarIconButton("unlock", "#cbd5e1", "#ffffff")
-        self.btn_lock.setToolTip("Khóa vị trí cửa sổ (Khóa để không bị kéo nhầm)")
+        self.btn_lock.setToolTip(tr(self._lang(), "tip_lock"))
         self.btn_lock.clicked.connect(self.toggle_lock)
 
-        # Subtle vertical divider separating tools from Windows 11 window caption controls
-        self.top_divider = QFrame()
-        self.top_divider.setFixedSize(1, 14)
-        self.top_divider.setStyleSheet("background-color: rgba(255, 255, 255, 0.16); border: none;")
+        self.btn_more = ToolbarIconButton("ellipsis", "#cbd5e1", "#ffffff")
+        self.btn_more.setToolTip(tr(self._lang(), "menu_more_tip"))
+        self.btn_more.clicked.connect(self._open_more_menu)
 
-        # Windows 11 Caption Controls: Minimize, Maximize/Restore/Compact, Close
-        self.btn_minimize = WindowCaptionButton("minimize")
-        self.btn_minimize.setToolTip("Thu nhỏ xuống thanh tác vụ")
-        self.btn_minimize.clicked.connect(self.showMinimized)
-
-        self.btn_fullscreen = WindowCaptionButton("maximize")
-        self.btn_fullscreen.setToolTip("Phóng to toàn màn hình (F11) - Tắt độ mờ khi toàn màn hình")
-        self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
-
-        self.btn_compact = WindowCaptionButton("restore")
-        self.btn_compact.setToolTip("Thu gọn / Mở rộng cửa sổ")
-        self.btn_compact.clicked.connect(self.toggle_compact)
-
-        self.btn_close = WindowCaptionButton("close")
-        self.btn_close.setToolTip("Thoát ứng dụng (Exit App)")
-        self.btn_close.clicked.connect(self.request_exit.emit)
-
-        self.top_bar.addWidget(self.btn_zoom_out)
-        self.top_bar.addWidget(self.btn_zoom_in)
-        self.top_bar.addWidget(self.btn_translate)
-        self.top_bar.addWidget(self.btn_playlist)
-        self.top_bar.addWidget(self.btn_search)
+        self.top_bar.addWidget(self.btn_wrong_lyrics)
         self.top_bar.addWidget(self.btn_settings)
         self.top_bar.addWidget(self.btn_lock)
-        self.top_bar.addSpacing(3)
-        self.top_bar.addWidget(self.top_divider)
-        self.top_bar.addSpacing(3)
-        self.top_bar.addWidget(self.btn_minimize)
-        self.top_bar.addWidget(self.btn_fullscreen)
-        self.top_bar.addWidget(self.btn_compact)
-        self.top_bar.addWidget(self.btn_close)
-
-        layout.addLayout(self.top_bar)
+        self.top_bar.addWidget(self.btn_more)
+        layout.addWidget(self.top_bar_widget)
 
         # ---------------------------------------------------------
         # 2. Main Animated Split Stage (Left/Center: Lyrics | Right: Video)
@@ -725,39 +1004,46 @@ class LyricOverlayWindow(QWidget):
 
         self.lyrics_box.addStretch(1)
 
-        self.lbl_prev2 = QLabel("")
+        self.lbl_prev2 = OutlinedLyricLabel("")
         self.lbl_prev2.setObjectName("FarLyric")
         self.lbl_prev2.setWordWrap(True)
+        self.lbl_prev2.set_outline_alpha(120)
 
-        self.lbl_prev = QLabel("")
+        self.lbl_prev = OutlinedLyricLabel("")
         self.lbl_prev.setObjectName("PrevLyric")
         self.lbl_prev.setWordWrap(True)
+        self.lbl_prev.set_outline_alpha(150)
 
-        self.lbl_active = QLabel("Chờ bài hát từ YouTube, Spotify, Chrome, Edge...")
+        self.lbl_active = OutlinedLyricLabel("Chờ bài hát từ YouTube, Spotify, Chrome, Edge...")
         self.lbl_active.setObjectName("ActiveLyric")
         self.lbl_active.setWordWrap(True)
+        self.lbl_active.set_outline_alpha(200)
 
         self.karaoke_widget = KaraokeLyricWidget(self.lyrics_widget)
         self.karaoke_widget.set_static_text("Chờ bài hát từ YouTube, Spotify, Chrome, Edge...")
         self.karaoke_widget.setVisible(False)
 
-        self.lbl_active_romaji = QLabel("")
+        self.lbl_active_romaji = OutlinedLyricLabel("")
         self.lbl_active_romaji.setObjectName("ActiveRomaji")
         self.lbl_active_romaji.setWordWrap(True)
+        self.lbl_active_romaji.set_outline_alpha(175)
         self.lbl_active_romaji.setVisible(False)
 
-        self.lbl_active_trans = QLabel("")
+        self.lbl_active_trans = OutlinedLyricLabel("")
         self.lbl_active_trans.setObjectName("ActiveTransLyric")
         self.lbl_active_trans.setWordWrap(True)
+        self.lbl_active_trans.set_outline_alpha(190)
         self.lbl_active_trans.setVisible(False)
 
-        self.lbl_next = QLabel("")
+        self.lbl_next = OutlinedLyricLabel("")
         self.lbl_next.setObjectName("NextLyric")
         self.lbl_next.setWordWrap(True)
+        self.lbl_next.set_outline_alpha(150)
 
-        self.lbl_next2 = QLabel("")
+        self.lbl_next2 = OutlinedLyricLabel("")
         self.lbl_next2.setObjectName("FarLyric")
         self.lbl_next2.setWordWrap(True)
+        self.lbl_next2.set_outline_alpha(120)
 
         for lbl in (
             self.lbl_prev2, self.lbl_prev, self.lbl_active,
@@ -782,6 +1068,7 @@ class LyricOverlayWindow(QWidget):
         self.video_display.clicked.connect(self.toggle_play_pause)
         self.video_display.video_id_resolved.connect(self._on_video_id_resolved)
         self.video_display.original_title_resolved.connect(self._on_youtube_original_title_resolved)
+        self.video_display.track_metadata_resolved.connect(self._on_ytdlp_track_metadata_resolved)
         self.video_display.intro_offset_resolved.connect(self._on_youtube_intro_offset_resolved)
         self.video_display.artwork_ready.connect(self._on_hd_artwork_ready)
         self.video_display.video_frame_artwork_ready.connect(self._on_video_frame_artwork_ready)
@@ -817,40 +1104,79 @@ class LyricOverlayWindow(QWidget):
         self.btn_playlist_pill.setVisible(False)
         self.btn_playlist_pill.raise_()
 
+        # Transient sync offset toast pill (shown briefly on global Ctrl+Alt+Left/Right/0 adjustment)
+        self.lbl_offset_toast = QLabel("", self.container)
+        self.lbl_offset_toast.setObjectName("OffsetToast")
+        self.lbl_offset_toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.lbl_offset_toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_offset_toast.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 0.90); color: #38bdf8; "
+            "border: 1px solid rgba(56, 189, 248, 0.55); border-radius: 11px; "
+            "padding: 4px 14px; font-size: 12px; font-weight: bold; font-family: 'Segoe UI', sans-serif;"
+        )
+        self.lbl_offset_toast.setVisible(False)
+        self._offset_toast_timer = QTimer(self)
+        self._offset_toast_timer.setSingleShot(True)
+        self._offset_toast_timer.timeout.connect(lambda: self.lbl_offset_toast.setVisible(False))
+
+        # Debug Sync Telemetry HUD (toggled with Ctrl+Shift+D; click-through)
+        self.lbl_debug_hud = QLabel("", self.container)
+        self.lbl_debug_hud.setObjectName("DebugHud")
+        self.lbl_debug_hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.lbl_debug_hud.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.lbl_debug_hud.setStyleSheet(
+            "background-color: rgba(9, 13, 24, 0.88); color: #e2e8f0; "
+            "border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 8px; "
+            "padding: 6px 9px; font-size: 10px; font-family: 'Consolas', 'Courier New', monospace;"
+        )
+        self.lbl_debug_hud.setVisible(False)
+
         # ---------------------------------------------------------
-        # 3. Media Controls Bar & Volume Control & Resizable Grip
+        # 3. Decluttered Bottom Bar (Hover-Reveal) + Merged Audio Chip + 2px Seek Bar
         # ---------------------------------------------------------
-        self.bottom_bar = QHBoxLayout()
+        self.bottom_bar_widget = QWidget(self.container)
+        self.bottom_bar_widget.setMouseTracking(True)
+        bb_sp = self.bottom_bar_widget.sizePolicy()
+        bb_sp.setRetainSizeWhenHidden(True)
+        self.bottom_bar_widget.setSizePolicy(bb_sp)
+        self._bot_opacity = QGraphicsOpacityEffect(self.bottom_bar_widget)
+        self._bot_opacity.setOpacity(1.0)
+        self.bottom_bar_widget.setGraphicsEffect(self._bot_opacity)
+        self._bot_fade_anim = QPropertyAnimation(self._bot_opacity, b"opacity", self)
+        self._bot_fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self.bottom_bar = QHBoxLayout(self.bottom_bar_widget)
+        self.bottom_bar.setContentsMargins(0, 0, 0, 0)
         self.bottom_bar.setSpacing(6)
 
         self.btn_seek_back = QPushButton(" -10s")
-        self.btn_seek_back.setIcon(IconFactory.create_icon("rewind_10", "#ffffff", 12))
-        self.btn_seek_back.setToolTip("Tua lùi video / bài hát 10 giây")
+        self.btn_seek_back.setIcon(IconFactory.create_icon("rewind_10", "#ffffff", 11))
+        self.btn_seek_back.setToolTip(tr(self._lang(), "tip_seek_back_10"))
         self.btn_seek_back.clicked.connect(lambda: self.seek_media_relative(-10.0))
 
-        self.btn_prev = QPushButton(" Câu Trước")
-        self.btn_prev.setIcon(IconFactory.create_icon("prev", "#ffffff"))
-        self.btn_prev.setToolTip("Chuyển về câu trước đó & tự động đồng bộ thời gian chuẩn vào YouTube")
+        self.btn_prev = QPushButton("")
+        self.btn_prev.setIcon(IconFactory.create_icon("prev", "#ffffff", 12))
+        self.btn_prev.setToolTip(tr(self._lang(), "tip_prev"))
         self.btn_prev.clicked.connect(self.jump_to_prev_line)
 
-        self.btn_play = QPushButton(" Phát/Dừng")
-        self.btn_play.setIcon(IconFactory.create_icon("play_pause", "#ffffff"))
-        self.btn_play.setToolTip("Phát hoặc Tạm dừng nhạc YouTube / Windows")
+        self.btn_play = QPushButton("")
+        self.btn_play.setIcon(IconFactory.create_icon("play_pause", "#ffffff", 12))
+        self.btn_play.setToolTip(tr(self._lang(), "tip_play"))
         self.btn_play.clicked.connect(self.toggle_play_pause)
 
-        self.btn_next = QPushButton(" Câu Tiếp")
-        self.btn_next.setIcon(IconFactory.create_icon("next", "#ffffff"))
-        self.btn_next.setToolTip("Chuyển tới câu tiếp theo & tự động đồng bộ thời gian chuẩn vào YouTube")
+        self.btn_next = QPushButton("")
+        self.btn_next.setIcon(IconFactory.create_icon("next", "#ffffff", 12))
+        self.btn_next.setToolTip(tr(self._lang(), "tip_next"))
         self.btn_next.clicked.connect(self.jump_to_next_line)
 
         self.btn_seek_fwd = QPushButton(" +10s")
-        self.btn_seek_fwd.setIcon(IconFactory.create_icon("forward_10", "#ffffff", 12))
-        self.btn_seek_fwd.setToolTip("Tua nhanh video / bài hát 10 giây")
+        self.btn_seek_fwd.setIcon(IconFactory.create_icon("forward_10", "#ffffff", 11))
+        self.btn_seek_fwd.setToolTip(tr(self._lang(), "tip_seek_fwd_10"))
         self.btn_seek_fwd.clicked.connect(lambda: self.seek_media_relative(10.0))
 
-        self.btn_next_track = QPushButton(" Bài Tiếp")
-        self.btn_next_track.setIcon(IconFactory.create_icon("next_track", "#ffffff", 12))
-        self.btn_next_track.setToolTip("Chuyển sang video / bài hát tiếp theo")
+        self.btn_next_track = QPushButton("")
+        self.btn_next_track.setIcon(IconFactory.create_icon("next_track", "#ffffff", 11))
+        self.btn_next_track.setToolTip(tr(self._lang(), "tip_next_track"))
         self.btn_next_track.clicked.connect(self.skip_next_track)
 
         for mbtn in [self.btn_prev, self.btn_play, self.btn_next, self.btn_next_track]:
@@ -860,121 +1186,90 @@ class LyricOverlayWindow(QWidget):
             sbtn.setCursor(Qt.CursorShape.PointingHandCursor)
             sbtn.setObjectName("SeekBtn")
 
-        # Volume Controls (wrapped in a clean container so % label never overlaps slider in narrow Mode 2)
-        self.vol_widget = QWidget()
-        self.vol_widget.setObjectName("VolWidget")
-        self.vol_container = QHBoxLayout(self.vol_widget)
-        self.vol_container.setContentsMargins(0, 0, 0, 0)
-        self.vol_container.setSpacing(6)
-
-        self.btn_vol = QPushButton()
-        self.btn_vol.setFixedSize(26, 24)
-        self.btn_vol.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_vol.setObjectName("IconBtn")
-        self.btn_vol.setToolTip("Bật / Tắt tiếng âm lượng (Mute)")
-        self.btn_vol.clicked.connect(self.toggle_volume_mute)
-
-        self.slider_vol = RoundVolumeSlider(self.vol_widget)
-        self.slider_vol.setObjectName("VolSlider")
-        self.slider_vol.setToolTip("Kéo để tăng / giảm âm lượng thiết bị phát đang dùng")
-
-        init_vol, init_muted, init_dev = self.volume_manager.get_state()
-        self.slider_vol.setValue(init_vol)
-        self.slider_vol.set_visual_state(muted=init_muted)
-
-        self.lbl_vol_val = QLabel("Mute" if init_muted else f"{init_vol}%")
-        self.lbl_vol_val.setStyleSheet("font-size: 11px; color: #ffffff; font-weight: bold; font-family: 'Segoe UI';")
-        self.lbl_vol_val.setFixedWidth(36)
-        self.lbl_vol_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        self.update_volume_icon(init_vol, init_muted)
-        if init_dev:
-            self.slider_vol.setToolTip(f"Thiết bị phát: {init_dev} ({init_vol}%)")
-            self.btn_vol.setToolTip(f"Bật / Tắt tiếng — {init_dev}")
-        self.slider_vol.valueChanged.connect(self.on_volume_slider_changed)
-
-        self.vol_container.addWidget(self.btn_vol)
-        self.vol_container.addWidget(self.slider_vol)
-        self.vol_container.addWidget(self.lbl_vol_val)
-
-        # Bluetooth Headphone Battery & Quick Audio Output Switcher Pill (click to slide up speaker/BT selector!)
+        # Single Merged Audio Chip: Volume % + Output Device Icon + Bluetooth Battery % -> opens unified popup!
         self._audio_popup = None
         self._audio_popup_closed_at = 0.0
-        self.bt_pill = ClickableAudioPill()
-        self.bt_pill.setObjectName("BtPill")
-        self.bt_pill.clicked.connect(self.toggle_audio_output_popup)
-        bt_pill_layout = QHBoxLayout(self.bt_pill)
-        bt_pill_layout.setContentsMargins(8, 3, 7, 3)
-        bt_pill_layout.setSpacing(5)
+        self.audio_chip = ClickableAudioPill(self.bottom_bar_widget)
+        self.audio_chip.setObjectName("BtPill")
+        self.audio_chip.setToolTip(tr(self._lang(), "chip_audio_tip"))
+        self.audio_chip.clicked.connect(self.toggle_audio_output_popup)
+        self.bt_pill = self.audio_chip  # Compatibility alias
+
+        chip_lay = QHBoxLayout(self.audio_chip)
+        chip_lay.setContentsMargins(8, 3, 7, 3)
+        chip_lay.setSpacing(5)
+
+        init_vol, init_muted, init_dev = self.volume_manager.get_state()
+        self._cur_vol_pct = init_vol
+        self._cur_vol_muted = init_muted
 
         self.lbl_bt_icon = QLabel()
-        self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("headphones", "#ffffff", 13))
+        self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("mute" if (init_muted or init_vol == 0) else "volume", "#f43f5e" if (init_muted or init_vol == 0) else "#ffffff", 13))
         self.lbl_bt_icon.setFixedSize(14, 14)
 
+        self.lbl_vol_val = QLabel(tr(self._lang(), "mute") if init_muted else f"{init_vol}%")
+        self.lbl_vol_val.setStyleSheet("font-size: 11px; color: #ffffff; font-weight: bold; font-family: 'Segoe UI';")
+
         self.lbl_bt_batt_icon = QLabel()
-        self.lbl_bt_batt_icon.setPixmap(IconFactory.create_pixmap("battery_full", "#4ade80", 14))
-        self.lbl_bt_batt_icon.setFixedSize(16, 14)
+        self.lbl_bt_batt_icon.setPixmap(IconFactory.create_pixmap("battery_full", "#4ade80", 13))
+        self.lbl_bt_batt_icon.setFixedSize(15, 13)
+        self.lbl_bt_batt_icon.setVisible(False)
 
         self.lbl_bt_text = QLabel("")
         self.lbl_bt_text.setObjectName("BtPillText")
-        self.lbl_bt_text.setStyleSheet("font-size: 11px; color: #ffffff; font-weight: bold; font-family: 'Segoe UI';")
+        self.lbl_bt_text.setStyleSheet("font-size: 10px; color: #cbd5e1; font-weight: bold; font-family: 'Segoe UI';")
+        self.lbl_bt_text.setVisible(False)
 
         self.lbl_bt_chevron = QLabel()
         self.lbl_bt_chevron.setPixmap(IconFactory.create_pixmap("chevron_up", "#cbd5e1", 9))
         self.lbl_bt_chevron.setFixedSize(10, 12)
 
-        bt_pill_layout.addWidget(self.lbl_bt_icon)
-        bt_pill_layout.addWidget(self.lbl_bt_batt_icon)
-        bt_pill_layout.addWidget(self.lbl_bt_text)
-        bt_pill_layout.addWidget(self.lbl_bt_chevron)
-        self.bt_pill.setVisible(False)
+        chip_lay.addWidget(self.lbl_bt_icon)
+        chip_lay.addWidget(self.lbl_vol_val)
+        chip_lay.addWidget(self.lbl_bt_batt_icon)
+        chip_lay.addWidget(self.lbl_bt_text)
+        chip_lay.addWidget(self.lbl_bt_chevron)
 
-        # App Version Label (Bottom-Left corner)
-        self.lbl_version = QLabel(APP_VERSION)
-        self.lbl_version.setObjectName("VersionLabel")
-        self.lbl_version.setToolTip(f"Phiên bản ứng dụng: LyricNow {APP_VERSION}")
-        self.lbl_version.setStyleSheet(
-            "font-size: 10px; color: rgba(255, 255, 255, 0.58); "
-            "font-weight: 600; font-family: 'Segoe UI', sans-serif; padding: 0 2px 1px 0;"
-        )
-
-        self.bottom_bar.addWidget(
-            self.lbl_version,
-            alignment=Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft
-        )
-        self.bottom_bar.addWidget(self.bt_pill)
-        self.bottom_bar.addStretch()
+        self.bottom_bar.addStretch(1)
         self.bottom_bar.addWidget(self.btn_seek_back)
         self.bottom_bar.addWidget(self.btn_prev)
         self.bottom_bar.addWidget(self.btn_play)
         self.bottom_bar.addWidget(self.btn_next)
         self.bottom_bar.addWidget(self.btn_seek_fwd)
         self.bottom_bar.addWidget(self.btn_next_track)
-        self.bottom_bar.addStretch()
-        self.bottom_bar.addWidget(self.vol_widget)
+        self.bottom_bar.addStretch(1)
+        self.bottom_bar.addWidget(self.audio_chip)
 
         # Resizable handle (Bottom-Right Size Grip)
         self.size_grip = QSizeGrip(self.container)
-        self.size_grip.setFixedSize(16, 16)
+        self.size_grip.setFixedSize(14, 14)
         self.bottom_bar.addWidget(self.size_grip, alignment=Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
 
-        layout.addLayout(self.bottom_bar)
+        layout.addWidget(self.bottom_bar_widget)
+
+        # Thin ~2px Interactive Seek Progress Bar along the very bottom edge
+        self.seek_bar = ThinSeekBar(self.container)
+        self.seek_bar.seek_requested.connect(self.seek_media_absolute)
+        layout.addWidget(self.seek_bar)
+
         self.outer_layout.addWidget(self.container)
 
     # ---------------------------------------------------------
     # Mode 1, Mode 2 & Mode 3 (Karaoke) Switching + Animated Video Toggle
     # ---------------------------------------------------------
     def _position_karaoke_video_btn(self):
-        if not hasattr(self, "btn_karaoke_video") or not hasattr(self, "btn_mode_dropdown"):
+        if not hasattr(self, "btn_karaoke_video") or not hasattr(self, "seg_mode"):
             return
-        if self.display_mode != 3:
+        if self.display_mode != 3 or self._dock_mode != "off" or not self._controls_visible:
             self.btn_karaoke_video.setVisible(False)
             return
-        g = self.btn_mode_dropdown.geometry()
-        if g.width() <= 10:
+        pos = self.seg_mode.mapTo(self.container, QPoint(0, 0))
+        w = self.seg_mode.width()
+        h = self.seg_mode.height()
+        if w <= 10:
             return
-        btn_w = max(84, g.width())
-        self.btn_karaoke_video.setGeometry(g.x(), g.y() + g.height() + 5, btn_w, 24)
+        btn_w = max(84, min(110, w))
+        self.btn_karaoke_video.setGeometry(pos.x(), pos.y() + h + 5, btn_w, 24)
         self.btn_karaoke_video.setVisible(True)
         self.btn_karaoke_video.raise_()
 
@@ -982,11 +1277,12 @@ class LyricOverlayWindow(QWidget):
         """Reserves exact vertical top margin for floating [Video] pill, song title & optional Playlist pill."""
         if not hasattr(self, "lyrics_box"):
             return
-        has_pl_pill = bool(getattr(self, "_pill_playlist_title", "")) and not self.is_compact
+        if self._dock_mode != "off" or self.is_compact:
+            self.lyrics_box.setContentsMargins(6, 0, 6, 0)
+            return
+        has_pl_pill = bool(getattr(self, "_pill_playlist_title", ""))
         extra_pl = 28 if has_pl_pill else 0
-        if self.is_compact:
-            top_m = 2
-        elif self.display_mode == 1:
+        if self.display_mode == 1:
             top_m = 2
         elif self.display_mode == 2:
             top_m = 28 + extra_pl
@@ -1051,7 +1347,7 @@ class LyricOverlayWindow(QWidget):
         if not hasattr(self, "btn_playlist_pill"):
             return
         pl_title = getattr(self, "_pill_playlist_title", "")
-        if self.is_compact or not pl_title or not title_rect.isValid() or title_rect.width() <= 20:
+        if self._dock_mode != "off" or self.is_compact or not pl_title or not title_rect.isValid() or title_rect.width() <= 20:
             self.btn_playlist_pill.setVisible(False)
             return
 
@@ -1085,7 +1381,7 @@ class LyricOverlayWindow(QWidget):
     def _update_song_title_position(self, animate: bool = False):
         if not hasattr(self, "lbl_song_info"):
             return
-        if self.is_compact:
+        if self._dock_mode != "off" or self.is_compact:
             self.lbl_song_info.setVisible(False)
             if hasattr(self, "btn_playlist_pill"):
                 self.btn_playlist_pill.setVisible(False)
@@ -1189,7 +1485,7 @@ class LyricOverlayWindow(QWidget):
             self.toggle_compact()
 
         if hasattr(self, "sync_timer") and self.sync_timer:
-            self.sync_timer.setInterval(25 if self.display_mode == 3 else 33)
+            self._update_render_timer_state()
 
         self._apply_mode_layout(resize_window=True)
         self.apply_settings(self.settings)
@@ -1231,6 +1527,8 @@ class LyricOverlayWindow(QWidget):
         """Toggle fullscreen in Mode 1 & Mode 3 using exact screen geometry (prevents Windows DWM/Qt6 ghosting)."""
         if self.display_mode not in (1, 3) and not force_exit:
             return
+        if self._dock_mode != "off" and not force_exit:
+            self.set_dock_mode("off", save=False)
 
         target_fs = False if force_exit else (not self.is_fullscreen)
         if target_fs == self.is_fullscreen:
@@ -1243,8 +1541,6 @@ class LyricOverlayWindow(QWidget):
             self.outer_layout.setContentsMargins(0, 0, 0, 0)
             self.container.set_corner_radius(0.0)
             self.size_grip.setVisible(False)
-            self.btn_fullscreen.set_kind("restore")
-            self.btn_fullscreen.setToolTip("Thu nhỏ về cửa sổ (Esc / F11) - Tự động bật lại độ mờ")
 
             screen = self.screen() or QApplication.primaryScreen()
             if screen:
@@ -1253,13 +1549,11 @@ class LyricOverlayWindow(QWidget):
             self.outer_layout.setContentsMargins(10, 10, 10, 10)
             self.container.set_corner_radius(14.0)
             self.size_grip.setVisible(not self.is_locked)
-            self.btn_fullscreen.set_kind("maximize")
-            self.btn_fullscreen.setToolTip("Phóng to toàn màn hình (F11) - Tắt độ mờ khi toàn màn hình")
 
             if self.normal_mode1_geom:
                 self.setGeometry(self.normal_mode1_geom)
 
-        # Re-apply settings to switch opacity (1.0 in fullscreen vs bg_opacity when restored) and font scale
+        # Re-apply settings to switch opacity (1.0 in fullscreen vs bg_opacity when restored), acrylic & font scale
         self.apply_settings(self.settings)
 
         # Force immediate clean layout & backing store flush
@@ -1272,6 +1566,14 @@ class LyricOverlayWindow(QWidget):
         QTimer.singleShot(20, self.repaint)
 
     def keyPressEvent(self, event):
+        if (
+            event.key() == Qt.Key.Key_D
+            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        ):
+            self.toggle_debug_overlay()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape and self.is_fullscreen:
             self.toggle_fullscreen(force_exit=True)
             event.accept()
@@ -1286,26 +1588,24 @@ class LyricOverlayWindow(QWidget):
         is_m1 = (self.display_mode == 1)
         is_m2 = (self.display_mode == 2)
         is_m3 = (self.display_mode == 3)
-        show_video_now = is_m1 or (is_m3 and self.karaoke_show_video)
+        is_dock = (self._dock_mode != "off")
+        show_video_now = (not is_dock) and (is_m1 or (is_m3 and self.karaoke_show_video))
 
         accent_hex = self.adaptive_palette.get("accent_hex", "#38bdf8")
-        self.btn_mode_dropdown.set_mode_state(self.display_mode, accent_hex)
+        self.seg_mode.set_mode_state(self.display_mode, accent_hex)
         self._update_karaoke_video_btn_style(accent_hex)
 
-        # Active line renderer: standard QLabel in Mode 1/2, word-by-word KaraokeLyricWidget in Mode 3
+        # Active line renderer: OutlinedLyricLabel in Mode 1/2, KaraokeLyricWidget in Mode 3
         self.lbl_active.setVisible(not is_m3)
         self.karaoke_widget.setVisible(is_m3)
 
-        # Show/hide mode-specific toolbar controls
-        self.btn_fullscreen.setVisible(is_m1 or is_m3)
-        self.btn_zoom_out.setVisible(is_m2)
-        self.btn_zoom_in.setVisible(is_m2)
-        self.btn_compact.setVisible(is_m2)
-        self.btn_karaoke_video.setVisible(is_m3)
+        # Show/hide mode-specific controls
+        self.btn_karaoke_video.setVisible(is_m3 and (not is_dock) and self._controls_visible)
+        self._update_seek_buttons_visibility()
         self.container.set_blurred_mode(True)
 
         if hasattr(self, "sync_timer") and self.sync_timer:
-            self.sync_timer.setInterval(25 if is_m3 else 33)
+            self._update_render_timer_state()
 
         # Reserve top breathing room for floating [Video] pill & top-centered song title
         self._apply_lyrics_top_margin()
@@ -1313,31 +1613,34 @@ class LyricOverlayWindow(QWidget):
         # Apply instant stage layout on mode change (smooth animation is for Mode 3 Video toggle!)
         self.split_stage.set_video_visible(show_video_now, animate=False)
 
-        self._suppress_resize_save = True
-        try:
-            if is_m1:
-                target_w = max(720, int(self.settings.get("mode1_w", 940)))
-                target_h = max(340, int(self.settings.get("mode1_h", 430)))
-                self.setMinimumSize(620, 300)
-                if resize_window and not self.is_fullscreen:
-                    self.resize(target_w, target_h)
-            elif is_m3:
-                target_w = max(680, int(self.settings.get("mode3_w", self.settings.get("mode1_w", 940))))
-                target_h = max(320, int(self.settings.get("mode3_h", self.settings.get("mode1_h", 430))))
-                self.setMinimumSize(540, 280)
-                if not show_video_now:
+        if not is_dock:
+            self._suppress_resize_save = True
+            try:
+                if is_m1:
+                    target_w = max(720, int(self.settings.get("mode1_w", 940)))
+                    target_h = max(340, int(self.settings.get("mode1_h", 430)))
+                    self.setMinimumSize(620, 300)
+                    if resize_window and not self.is_fullscreen:
+                        self.resize(target_w, target_h)
+                elif is_m3:
+                    target_w = max(680, int(self.settings.get("mode3_w", self.settings.get("mode1_w", 940))))
+                    target_h = max(320, int(self.settings.get("mode3_h", self.settings.get("mode1_h", 430))))
+                    self.setMinimumSize(540, 280)
+                    if not show_video_now:
+                        self.video_display.stop_video(clear_artwork=False)
+                    if resize_window and not self.is_fullscreen:
+                        self.resize(target_w, target_h)
+                else:
+                    target_w = max(360, int(self.settings.get("win_w", 680)))
+                    target_h = max(140, int(self.settings.get("win_h", 220)))
+                    self.setMinimumSize(280, 68)
                     self.video_display.stop_video(clear_artwork=False)
-                if resize_window and not self.is_fullscreen:
-                    self.resize(target_w, target_h)
-            else:
-                target_w = max(360, int(self.settings.get("win_w", 680)))
-                target_h = max(140, int(self.settings.get("win_h", 220)))
-                self.setMinimumSize(280, 68)
-                self.video_display.stop_video(clear_artwork=False)
-                if resize_window:
-                    self.resize(target_w, target_h)
-        finally:
-            self._suppress_resize_save = False
+                    if resize_window:
+                        self.resize(target_w, target_h)
+            finally:
+                self._suppress_resize_save = False
+        else:
+            self.video_display.stop_video(clear_artwork=False)
 
         self._trigger_track_media_load()
 
@@ -1461,6 +1764,15 @@ class LyricOverlayWindow(QWidget):
             return
         if not self.current_video_id:
             self.current_video_id = vid
+            if not getattr(self, "_track_offset_user_set", False):
+                saved_off = self._lookup_saved_track_offset(video_id=vid)
+                if saved_off is not None:
+                    self.settings["sync_offset"] = saved_off
+                    self._last_applied_sync_offset = saved_off
+                    if self.current_lyrics:
+                        self.current_lyrics["sync_offset"] = saved_off
+                        self.current_lyrics["user_sync_offset"] = True
+                    self.update_lyric_display()
 
     def _on_youtube_original_title_resolved(self, req_key: str, vid: str, orig_title: str, orig_author: str):
         """
@@ -1474,6 +1786,44 @@ class LyricOverlayWindow(QWidget):
         self._resolved_orig_title = orig_title.strip()
         self._resolved_orig_artist = (orig_author or "").strip()
         self._maybe_retry_lyrics_with_orig_title()
+
+    def _on_ytdlp_track_metadata_resolved(self, req_key: str, vid: str, meta: dict):
+        """Captures structured track/artist/album metadata from yt-dlp and retries low-confidence lyrics once."""
+        if not isinstance(meta, dict) or not (meta.get("track") or meta.get("artist")):
+            return
+        if req_key and self._current_video_req_key and req_key != self._current_video_req_key:
+            return
+        self._resolved_ytdlp_meta = dict(meta)
+        if self.current_media_state and self.current_media_state.title:
+            self.lbl_song_info.setText(
+                format_clean_display_title(
+                    self.current_media_state.title,
+                    self.current_media_state.artist,
+                    ytdlp_meta=self._resolved_ytdlp_meta,
+                )
+            )
+        if getattr(self, "_ytdlp_meta_retried_gen", -1) == self._track_gen:
+            return
+        if self.current_lyrics:
+            src_str = str(self.current_lyrics.get("source") or "")
+            if self.current_lyrics.get("pinned") or ("Manual" in src_str) or ("Custom" in src_str):
+                return
+            if self.current_lyrics.get("has_real_timestamps") and float(self.current_lyrics.get("confidence", 0.0)) >= 0.72:
+                return
+        if not self.current_media_state:
+            return
+        self._ytdlp_meta_retried_gen = self._track_gen
+        cur_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+        print(f"[Overlay] Retrying lyrics using yt-dlp structured metadata: {meta}")
+        self._start_async_lyric_fetch(
+            self._track_gen,
+            self.current_media_state.title,
+            self.current_media_state.artist,
+            cur_dur,
+            is_recheck=True,
+            video_id=vid or self.current_video_id or "",
+            ytdlp_meta=self._resolved_ytdlp_meta,
+        )
 
     def _maybe_retry_lyrics_with_orig_title(self):
         """Retries lyric search using YouTube's true untranslated title when auto-translated title yielded no lyrics."""
@@ -1550,6 +1900,7 @@ class LyricOverlayWindow(QWidget):
             self.current_lyrics["sync_offset"] = auto_off
             self.current_lyrics["_mv_intro_applied"] = True
             self.settings["sync_offset"] = auto_off
+            self._last_applied_sync_offset = auto_off
             self.current_line_index = -99
             print(f"[Overlay] Applied MV cinematic intro sync offset {auto_off:+.2f}s (vid_dur={vid_dur:.1f}s, src_dur={src_dur:.1f}s)")
             self.update_lyric_display()
@@ -1578,12 +1929,14 @@ class LyricOverlayWindow(QWidget):
             return
         palette = ThemeExtractor.extract_adaptive_palette(source)
         self.adaptive_palette = palette
+        scrim_alpha = max(0.50, min(0.65, float(self.settings.get("acrylic_tint_alpha", 0.58) or 0.58)))
         blurred = ThemeExtractor.create_blurred_background(
             source,
             target_w=max(480, self.width()),
             target_h=max(270, self.height()),
             blur_radius=28,
-            scrim_rgb=palette.get("scrim_rgb")
+            scrim_rgb=palette.get("scrim_rgb"),
+            scrim_alpha=scrim_alpha,
         )
         self.container.set_blurred_background(blurred, palette.get("accent_hex"))
         c = QColor(palette.get("accent_hex", "#ffffff"))
@@ -1629,53 +1982,65 @@ class LyricOverlayWindow(QWidget):
     # ---------------------------------------------------------
     # Volume Controls (Live Sync with Active Windows Audio Device)
     # ---------------------------------------------------------
+    def _refresh_active_audio_device(self) -> bool:
+        """Refreshes cached active Windows output device key/name. Returns True if device key changed."""
+        try:
+            dev_key = self.volume_manager.get_device_key() or "default"
+            dev_name = self.volume_manager.get_device_name() or ""
+        except Exception:
+            dev_key = "default"
+            dev_name = ""
+        changed = (dev_key != getattr(self, "_active_device_key", "default"))
+        self._active_device_key = dev_key
+        if dev_name:
+            self._active_device_name = dev_name
+        return changed
+
     def sync_system_volume(self):
-        """Syncs slider & icon in real time with the active Windows output device (speakers or headphones)."""
-        if not hasattr(self, "slider_vol") or self.slider_vol.isSliderDown():
+        """Syncs merged audio chip (volume %, output icon, BT battery) in real time with Windows audio."""
+        if not hasattr(self, "audio_chip"):
             return
         try:
             vol, muted, dev_name = self.volume_manager.get_state()
         except Exception:
             return
 
-        state = (vol, muted, dev_name)
+        dev_changed = self._refresh_active_audio_device()
+        state = (vol, muted, dev_name, self._active_device_key)
         if state == getattr(self, "_last_vol_state", None):
             return
         self._last_vol_state = state
+        self._cur_vol_pct = int(vol)
+        self._cur_vol_muted = bool(muted)
 
-        self.slider_vol.blockSignals(True)
-        self.slider_vol.setValue(vol)
-        self.slider_vol.blockSignals(False)
-        self.slider_vol.set_visual_state(muted=muted)
+        status_txt = tr(self._lang(), "mute") if muted else f"{vol}%"
+        self.lbl_vol_val.setText(status_txt)
+        self.update_volume_icon(vol, muted, dev_name)
+        self._refresh_audio_chip_tooltip(dev_name)
 
-        self.lbl_vol_val.setText("Mute" if muted else f"{vol}%")
-        self.update_volume_icon(vol, muted)
+        if dev_changed and self.current_media_state:
+            self.update_lyric_display()
 
+    def _refresh_audio_chip_tooltip(self, dev_name: str = ""):
+        if not hasattr(self, "audio_chip"):
+            return
+        lang = self._lang()
+        status_txt = tr(lang, "mute") if self._cur_vol_muted else f"{self._cur_vol_pct}%"
+        parts = []
         if dev_name:
-            status_txt = tr(self._lang(), "mute") if muted else f"{vol}%"
-            self.slider_vol.setToolTip(tr(self._lang(), "tip_vol_dev", dev=dev_name, status=status_txt))
-            self.btn_vol.setToolTip(tr(self._lang(), "tip_vol_mute", dev=dev_name))
-            self._update_bt_pill_output_icon(dev_name)
+            parts.append(tr(lang, "tip_vol_dev", dev=dev_name, status=status_txt))
+        bt_tip = getattr(self, "_bt_tooltip_summary", "")
+        if bt_tip:
+            parts.append(bt_tip)
+        parts.append(tr(lang, "chip_audio_tip"))
+        self.audio_chip.setToolTip("\n".join(parts))
 
     def _update_bt_pill_output_icon(self, active_dev_name: str = ""):
-        """Reflects whether active playback is routed to Bluetooth/Headphones or PC System Speakers."""
-        if not hasattr(self, "lbl_bt_icon"):
-            return
-        low = (active_dev_name or "").lower()
-        bt_name = (self.current_bt_state.device_name or "").lower() if (self.current_bt_state and self.current_bt_state.connected) else ""
-        is_hp = any(k in low for k in ("headphone", "headset", "earphone", "bluetooth", "airpods", "buds", "tws", "tai nghe"))
-        if not is_hp and bt_name and len(bt_name) >= 3:
-            is_hp = (bt_name in low) or any(w in low for w in bt_name.split() if len(w) >= 4)
-        self._is_bt_output_active = bool(is_hp and any(k in low for k in ("bluetooth", "airpods", "buds", "tws", "hands-free", "a2dp")) or (is_hp and bool(bt_name)))
-        accent_hex = self.adaptive_palette.get("accent_hex", "#38bdf8")
-        if is_hp or not low:
-            self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("headphones", "#ffffff", 13))
-        else:
-            # Bluetooth is connected, but user routed audio to PC system speakers
-            self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("volume", accent_hex, 13))
+        """Reflects active output (mute / Bluetooth headphones / speakers) inside the merged audio chip."""
+        self.update_volume_icon(self._cur_vol_pct, self._cur_vol_muted, active_dev_name)
 
     def toggle_audio_output_popup(self):
-        """Slides up the Audio Output Device Selector directly above the bottom-left pill."""
+        """Slides up the unified Volume + Output Device + Bluetooth Battery popup above the audio chip."""
         if self._audio_popup is not None:
             try:
                 was_vis = self._audio_popup.isVisible()
@@ -1686,7 +2051,6 @@ class LyricOverlayWindow(QWidget):
             if was_vis:
                 return
 
-        # Debounce right after clicking bt_pill to dismiss an open popup (prevents close+reopen flicker)
         if (time.monotonic() - getattr(self, "_audio_popup_closed_at", 0.0)) < 0.22:
             return
 
@@ -1694,11 +2058,25 @@ class LyricOverlayWindow(QWidget):
         devices = self.volume_manager.list_output_devices(bt_device_name=bt_name)
         accent_hex = self.adaptive_palette.get("accent_hex", "#38bdf8")
 
-        popup = AudioOutputPopup(devices, accent_hex=accent_hex, app_lang=self._lang(), parent=self)
+        popup = AudioOutputPopup(
+            devices,
+            accent_hex=accent_hex,
+            app_lang=self._lang(),
+            volume=self._cur_vol_pct,
+            muted=self._cur_vol_muted,
+            bt_state=self.current_bt_state,
+            parent=self,
+        )
         popup.device_selected.connect(self._on_audio_device_selected)
+        popup.volume_changed.connect(self.on_volume_slider_changed)
+        popup.mute_toggled.connect(self.toggle_volume_mute)
         popup.closed.connect(self._on_audio_popup_closed)
         self._audio_popup = popup
-        anchor = self.bt_pill.mapToGlobal(QPoint(0, 0))
+        # Keep controls visible while popup is open
+        self._hover_hide_timer.stop()
+        # Anchor aligned right with audio_chip so popup opens cleanly above bottom-right chip
+        chip_top_right = self.audio_chip.mapToGlobal(QPoint(self.audio_chip.width(), 0))
+        anchor = QPoint(chip_top_right.x() - popup.width(), chip_top_right.y())
         popup.show_slide_up(anchor, animate=True)
 
     def _on_audio_popup_closed(self):
@@ -1708,6 +2086,7 @@ class LyricOverlayWindow(QWidget):
         self.active_edge = None
         self.drag_position = QPoint()
         self.unsetCursor()
+        self._bump_hover_timer()
 
     def _on_audio_device_selected(self, dev_id: str):
         """Switches active Windows playback output immediately without toggling Bluetooth."""
@@ -1720,39 +2099,54 @@ class LyricOverlayWindow(QWidget):
             QTimer.singleShot(120, self.sync_system_volume)
 
     def on_volume_slider_changed(self, value: int):
-        self.volume_manager.set_volume(value)
-        is_mute = (value == 0) or self.volume_manager.is_muted()
-        self.lbl_vol_val.setText("Mute" if (is_mute and value > 0) else f"{value}%")
-        self.slider_vol.set_visual_state(muted=is_mute)
-        self.update_volume_icon(value, is_mute)
-        self._last_vol_state = (value, is_mute, self.volume_manager.get_device_name())
+        val = max(0, min(100, int(value)))
+        self.volume_manager.set_volume(val)
+        is_mute = (val == 0) or self.volume_manager.is_muted()
+        self._cur_vol_pct = val
+        self._cur_vol_muted = bool(is_mute)
+        self.lbl_vol_val.setText(tr(self._lang(), "mute") if (is_mute and val > 0) else f"{val}%")
+        dev_name = self.volume_manager.get_device_name()
+        self.update_volume_icon(val, is_mute, dev_name)
+        self._last_vol_state = (val, is_mute, dev_name, self._active_device_key)
 
     def toggle_volume_mute(self):
         new_mute = self.volume_manager.toggle_mute()
         curr_vol, _, dev_name = self.volume_manager.get_state()
-        self.slider_vol.blockSignals(True)
-        self.slider_vol.setValue(curr_vol)
-        self.slider_vol.blockSignals(False)
-        self.slider_vol.set_visual_state(muted=new_mute)
-        self.update_volume_icon(curr_vol, new_mute)
-        self.lbl_vol_val.setText("Mute" if new_mute else f"{curr_vol}%")
-        self._last_vol_state = (curr_vol, new_mute, dev_name)
+        self._cur_vol_pct = int(curr_vol)
+        self._cur_vol_muted = bool(new_mute)
+        self.update_volume_icon(curr_vol, new_mute, dev_name)
+        self.lbl_vol_val.setText(tr(self._lang(), "mute") if new_mute else f"{curr_vol}%")
+        self._last_vol_state = (curr_vol, new_mute, dev_name, self._active_device_key)
 
-    def update_volume_icon(self, vol_percent: int, is_muted: bool):
+    def update_volume_icon(self, vol_percent: int, is_muted: bool, active_dev_name: str = ""):
+        if not hasattr(self, "lbl_bt_icon"):
+            return
+        low = (active_dev_name or self._active_device_name or "").lower()
+        bt_name = (self.current_bt_state.device_name or "").lower() if (self.current_bt_state and self.current_bt_state.connected) else ""
+        is_hp = any(k in low for k in ("headphone", "headset", "earphone", "bluetooth", "airpods", "buds", "tws", "tai nghe"))
+        if not is_hp and bt_name and len(bt_name) >= 3:
+            is_hp = (bt_name in low) or any(w in low for w in bt_name.split() if len(w) >= 4)
+        self._is_bt_output_active = bool(
+            (is_hp and any(k in low for k in ("bluetooth", "airpods", "buds", "tws", "hands-free", "a2dp")))
+            or (is_hp and bool(bt_name))
+        )
+        accent_hex = self.adaptive_palette.get("accent_hex", "#38bdf8")
         if is_muted or vol_percent == 0:
-            self.btn_vol.setIcon(IconFactory.create_icon("mute", "#f43f5e"))
+            self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("mute", "#f43f5e", 13))
+        elif is_hp:
+            self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("headphones", accent_hex, 13))
         else:
-            self.btn_vol.setIcon(IconFactory.create_icon("volume", "#ffffff"))
+            self.lbl_bt_icon.setPixmap(IconFactory.create_pixmap("volume", "#ffffff", 13))
 
     def _lang(self) -> str:
         return (self.settings.get("app_lang") or "vi") if isinstance(self.settings, dict) else "vi"
 
     def _apply_ui_language(self, lang: str):
-        """Applies the selected App UI Language live to all buttons, tooltips, dropdowns & idle text."""
+        """Applies the selected App UI Language live to all buttons, tooltips, segmented switcher & idle text."""
         lang = lang or "vi"
         self.setWindowTitle(tr(lang, "app_title", ver=APP_VERSION))
-        if hasattr(self, "btn_mode_dropdown"):
-            self.btn_mode_dropdown.set_language(lang)
+        if hasattr(self, "seg_mode"):
+            self.seg_mode.set_language(lang)
         if hasattr(self, "video_display"):
             self.video_display.set_language(lang)
         if hasattr(self, "btn_karaoke_video"):
@@ -1768,25 +2162,15 @@ class LyricOverlayWindow(QWidget):
             self.btn_next.setToolTip(tr(lang, "tip_next"))
             self.btn_seek_fwd.setToolTip(tr(lang, "tip_seek_fwd_10"))
             self.btn_next_track.setToolTip(tr(lang, "tip_next_track"))
-        if hasattr(self, "btn_zoom_out"):
-            self.btn_zoom_out.setToolTip(tr(lang, "tip_zoom_out"))
-            self.btn_zoom_in.setToolTip(tr(lang, "tip_zoom_in"))
-        if hasattr(self, "btn_playlist"):
-            self.btn_playlist.setToolTip(tr(lang, "tip_playlist"))
-        if hasattr(self, "btn_search"):
-            self.btn_search.setToolTip(tr(lang, "tip_search"))
+        if hasattr(self, "btn_wrong_lyrics"):
+            self.btn_wrong_lyrics.setText(tr(lang, "btn_wrong_lyrics"))
+            self.btn_wrong_lyrics.setToolTip(tr(lang, "tip_wrong_lyrics"))
+        if hasattr(self, "btn_settings"):
             self.btn_settings.setToolTip(tr(lang, "tip_settings"))
             self.btn_lock.setToolTip(tr(lang, "tip_locked" if self.is_locked else "tip_lock"))
-            self.btn_minimize.setToolTip(tr(lang, "tip_minimize"))
-            self.btn_fullscreen.setToolTip(tr(lang, "tip_exit_fullscreen" if self.is_fullscreen else "tip_fullscreen"))
-            self.btn_compact.setToolTip(tr(lang, "tip_compact"))
-            self.btn_close.setToolTip(tr(lang, "tip_close"))
-        if hasattr(self, "btn_translate"):
-            trans_enabled = bool(self.settings.get("enable_translation", True))
-            self.btn_translate.setToolTip(
-                tr(lang, "tip_trans_on", lang=self.settings.get("translate_lang", "vi"))
-                if trans_enabled else tr(lang, "tip_trans_off")
-            )
+            self.btn_more.setToolTip(tr(lang, "menu_more_tip"))
+        if hasattr(self, "audio_chip"):
+            self._refresh_audio_chip_tooltip(self._active_device_name)
         # Update idle placeholders if no track is playing yet
         if not self.current_media_state and not self.current_lyrics:
             if hasattr(self, "lbl_song_info"):
@@ -1900,29 +2284,30 @@ class LyricOverlayWindow(QWidget):
         self._active_font_stack = font_stack
         self._active_font_family = font_family
 
-        # Update Mode Dropdown, Karaoke Video toggle pill & floating Song Title theme
-        self.btn_mode_dropdown.set_mode_state(self.display_mode, accent_hex)
+        # Update Segmented Mode Switcher, Karaoke Video toggle pill, SeekBar & floating Song Title theme
+        self.seg_mode.set_mode_state(self.display_mode, accent_hex)
         self._update_karaoke_video_btn_style(accent_hex)
+        if hasattr(self, "seek_bar"):
+            self.seek_bar.set_accent(accent_hex)
         if hasattr(self, "lbl_song_info") and hasattr(self.lbl_song_info, "set_theme"):
             self.lbl_song_info.set_theme(accent_hex, 15 if (is_stage_mode and self.is_fullscreen) else 13)
         if hasattr(self, "karaoke_widget"):
             self.karaoke_widget.set_style(families, active_font_size, color_hi)
             if not getattr(self.split_stage, "_animating", False):
                 self.karaoke_widget.set_align_progress(
-                    1.0 if (self.display_mode == 3 and not self.karaoke_show_video) else 0.0
+                    1.0 if (self._dock_mode != "off" or (self.display_mode == 3 and not self.karaoke_show_video)) else 0.0
                 )
 
-        # Sync translate toggle icon state
         trans_enabled = bool(self.settings.get("enable_translation", True))
-        self.btn_translate.set_icon_state(
-            "language",
-            normal_color="#38bdf8" if trans_enabled else "#cbd5e1",
-            hover_color="#7dd3fc" if trans_enabled else "#ffffff"
-        )
-        self.btn_translate.setToolTip(
-            tr(self._lang(), "tip_trans_on", lang=self.settings.get("translate_lang", "vi"))
-            if trans_enabled else tr(self._lang(), "tip_trans_off")
-        )
+        # In Pill/Dock mode, keep strictly single active lyric line visible
+        if self._dock_mode != "off":
+            self.lbl_prev2.setVisible(False)
+            self.lbl_prev.setVisible(False)
+            self.lbl_next.setVisible(False)
+            self.lbl_next2.setVisible(False)
+            self.lbl_active_romaji.setVisible(False)
+            self.lbl_active_trans.setVisible(False)
+            self.lbl_active.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         qss = f"""
             #GlassContainer {{
@@ -2069,6 +2454,33 @@ class LyricOverlayWindow(QWidget):
                 border: 1px solid {accent_hex};
                 color: #ffffff;
             }}
+            #WrongLyricsBtn {{
+                background-color: rgba(255, 255, 255, 0.10);
+                color: #cbd5e1;
+                border: 1px solid rgba(255, 255, 255, 0.20);
+                border-radius: 6px;
+                padding: 1px 7px;
+                font-size: 10px;
+                font-weight: 600;
+            }}
+            #WrongLyricsBtn:hover {{
+                background-color: rgba(255, 255, 255, 0.22);
+                border: 1px solid {accent_hex};
+                color: #ffffff;
+            }}
+            #WrongLyricsBtnWarn {{
+                background-color: rgba(245, 158, 11, 0.24);
+                color: #fde68a;
+                border: 1px solid rgba(251, 191, 36, 0.65);
+                border-radius: 6px;
+                padding: 1px 7px;
+                font-size: 10px;
+                font-weight: 700;
+            }}
+            #WrongLyricsBtnWarn:hover {{
+                background-color: rgba(245, 158, 11, 0.38);
+                color: #ffffff;
+            }}
             QSizeGrip {{
                 width: 14px;
                 height: 14px;
@@ -2076,13 +2488,38 @@ class LyricOverlayWindow(QWidget):
             }}
         """
         self.container.setStyleSheet(qss)
-        if hasattr(self, "slider_vol"):
-            self.slider_vol.set_visual_state(muted=self.slider_vol._muted_visual, accent_hex=accent_hex)
+        self._apply_win_acrylic()
         self._last_fit_style_key = None
         QTimer.singleShot(0, self._position_karaoke_video_btn)
         QTimer.singleShot(0, lambda: self._update_song_title_position(animate=False))
 
+        # Apply hover-reveal & dock preferences cleanly when settings change
+        desired_dock = str(settings.get("dock_mode", self._dock_mode) or "off").strip().lower()
+        if desired_dock in ("off", "top", "bottom") and desired_dock != self._dock_mode:
+            self.set_dock_mode(desired_dock, save=False)
+        else:
+            if bool(settings.get("always_show_controls", False)):
+                self._hover_hide_timer.stop()
+                self.set_controls_visible(True, animate=False)
+            elif not self._is_hovered and not self._more_menu_open:
+                self.set_controls_visible(False, animate=False)
+            self._update_seek_buttons_visibility()
+
+        # Live toggle Win32 global hotkeys based on settings['enable_global_hotkeys']
+        if bool(settings.get("enable_global_hotkeys", True)):
+            if self.isVisible():
+                self._register_global_hotkeys()
+        else:
+            self._unregister_global_hotkeys()
+
         # Refresh or start translation when settings change
+        new_sync_off = self._sanitize_sync_offset(settings.get("sync_offset"))
+        if abs(new_sync_off - getattr(self, "_last_applied_sync_offset", 0.0)) >= 0.005:
+            self._last_applied_sync_offset = new_sync_off
+            if self.current_media_state and self.current_lyrics:
+                self._track_offset_user_set = True
+                self._persist_track_offset(new_sync_off, emit_autosave=False)
+
         if self.current_lyrics:
             if trans_enabled:
                 self._trigger_translation_if_needed()
@@ -2091,6 +2528,7 @@ class LyricOverlayWindow(QWidget):
                 self.update_lyric_display()
         else:
             self._fit_active_lyric_fonts()
+            self._update_debug_hud()
 
     # ---------------------------------------------------------
     # Multilingual Translation (Async Background Worker)
@@ -2112,6 +2550,12 @@ class LyricOverlayWindow(QWidget):
 
     def _sync_surrounding_lines_visibility(self, has_foreign_sub: bool):
         """Keeps the 3-tier foreign subtitle layout uncluttered like an MV/Vietsub card."""
+        if self._dock_mode != "off" or self.is_compact:
+            self.lbl_prev2.setVisible(False)
+            self.lbl_prev.setVisible(False)
+            self.lbl_next.setVisible(False)
+            self.lbl_next2.setVisible(False)
+            return
         line_mode = int(self.settings.get("line_mode", 1))
         if self.display_mode in (1, 3):
             show_far = (not has_foreign_sub) or self.is_fullscreen
@@ -2250,7 +2694,8 @@ class LyricOverlayWindow(QWidget):
 
     def _update_active_translation_label(self, idx: int):
         if (
-            self.is_compact
+            self._dock_mode != "off"
+            or self.is_compact
             or not self.settings.get("enable_translation", True)
             or not self.current_lyrics
             or not self.current_lyrics.get("synced", False)
@@ -2412,8 +2857,69 @@ class LyricOverlayWindow(QWidget):
 
         self._update_active_translation_label(self._effective_display_index())
 
-    def _start_async_lyric_fetch(self, track_gen: int, title: str, artist: str, duration: float, is_recheck: bool = False):
-        """Launches non-blocking background lyric lookup so UI & video stay 60 FPS with zero freeze."""
+    def _set_wrong_lyrics_alert(self, uncertain: bool) -> None:
+        if not hasattr(self, "btn_wrong_lyrics"):
+            return
+        target_name = "WrongLyricsBtnWarn" if uncertain else "WrongLyricsBtn"
+        if self.btn_wrong_lyrics.objectName() != target_name:
+            self.btn_wrong_lyrics.setObjectName(target_name)
+            self.btn_wrong_lyrics.style().unpolish(self.btn_wrong_lyrics)
+            self.btn_wrong_lyrics.style().polish(self.btn_wrong_lyrics)
+        self.btn_wrong_lyrics.setVisible(bool(uncertain))
+
+    def open_wrong_lyrics_picker(self) -> None:
+        """Opens the 'Wrong Lyrics?' candidate picker (up to 5 matches) to choose & pin the right lyrics."""
+        if getattr(self, "_wrong_lyrics_dialog", None) is not None:
+            try:
+                if self._wrong_lyrics_dialog.isVisible():
+                    self._wrong_lyrics_dialog.raise_()
+                    self._wrong_lyrics_dialog.activateWindow()
+                    return
+                self._wrong_lyrics_dialog.close()
+            except Exception:
+                pass
+            self._wrong_lyrics_dialog = None
+
+        query = ""
+        dur = 0.0
+        if self.current_media_state and self.current_media_state.title:
+            parsed = parse_track_metadata(
+                self.current_media_state.title,
+                self.current_media_state.artist,
+                ytdlp_meta=self._resolved_ytdlp_meta,
+            )
+            query = f"{parsed.title} {parsed.primary_artist}".strip() if parsed.title else self.current_media_state.title
+            dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+
+        accent = self.adaptive_palette.get("accent_hex", "#38bdf8") if isinstance(self.adaptive_palette, dict) else "#38bdf8"
+        dlg = WrongLyricsDialog(
+            self.lyrics_provider,
+            candidates=list(getattr(self, "_current_lyric_candidates", []) or []),
+            track_query=query,
+            target_duration=dur,
+            app_lang=self._lang(),
+            accent_hex=accent,
+            parent=self,
+        )
+        dlg.setModal(False)
+        dlg.candidate_pinned.connect(self.apply_pinned_candidate)
+        dlg.finished.connect(lambda _r, d=dlg: setattr(self, "_wrong_lyrics_dialog", None) if self._wrong_lyrics_dialog is d else None)
+        self._wrong_lyrics_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def apply_pinned_candidate(self, candidate: dict) -> None:
+        """Applies a user-picked candidate from 'Wrong Lyrics?' and pins it into stable cache."""
+        if not isinstance(candidate, dict) or not candidate.get("lines"):
+            return
+        payload = dict(candidate)
+        payload["pinned"] = True
+        payload["uncertain"] = False
+        self._set_wrong_lyrics_alert(False)
+        self.set_custom_lyrics(payload)
+
+    def _cancel_inflight_lyric_fetch(self) -> None:
         if self.lyric_fetch_worker:
             old_fw = self.lyric_fetch_worker
             self.lyric_fetch_worker = None
@@ -2428,7 +2934,49 @@ class LyricOverlayWindow(QWidget):
             else:
                 QTimer.singleShot(600, lambda w=old_fw: self._cleanup_old_fetch_worker(w))
 
-        fw = LyricFetchWorker(self.lyrics_provider, track_gen, title, artist, duration, is_recheck=is_recheck)
+    def _flush_debounced_lyric_fetch(self) -> None:
+        """Executes the debounced lyric lookup once title & duration stabilize (~400ms)."""
+        payload = self._gen_tracker.consume_pending()
+        if not payload:
+            return
+        gen = int(payload["gen"])
+        title = payload["title"]
+        artist = payload["artist"]
+        dur = float(payload.get("duration") or 0.0)
+        vid = payload.get("video_id") or self.current_video_id or ""
+        self._dur_recheck_key = (title, int(round(dur / 5.0))) if dur > 30.0 else None
+        self._start_async_lyric_fetch(
+            gen,
+            title,
+            artist,
+            dur,
+            is_recheck=False,
+            video_id=vid,
+            ytdlp_meta=self._resolved_ytdlp_meta,
+        )
+
+    def _start_async_lyric_fetch(
+        self,
+        track_gen: int,
+        title: str,
+        artist: str,
+        duration: float,
+        is_recheck: bool = False,
+        video_id: str = "",
+        ytdlp_meta: Optional[Dict] = None,
+    ):
+        """Launches non-blocking background lyric lookup so UI & video stay 60 FPS with zero freeze."""
+        self._cancel_inflight_lyric_fetch()
+        fw = LyricFetchWorker(
+            self.lyrics_provider,
+            track_gen,
+            title,
+            artist,
+            duration,
+            is_recheck=is_recheck,
+            video_id=video_id or self.current_video_id or "",
+            ytdlp_meta=ytdlp_meta if ytdlp_meta is not None else self._resolved_ytdlp_meta,
+        )
         fw.fetched.connect(self._on_lyrics_fetched)
         self.lyric_fetch_worker = fw
         fw.start()
@@ -2439,51 +2987,71 @@ class LyricOverlayWindow(QWidget):
             off = float(val or 0.0)
         except Exception:
             return 0.0
-        # Guard against corrupted huge negative offsets (e.g. -120s) that freeze lyrics until song ends!
         if off < -45.0 or off > 75.0:
             return 0.0
         return off
 
     def _on_lyrics_fetched(self, gen: int, req_title: str, req_artist: str, req_dur: float, is_recheck: bool, lyrics_data):
-        if gen != self._track_gen:
+        if not self._gen_tracker.accept_result(gen) or gen != self._track_gen:
             return
         if is_recheck:
-            if not lyrics_data or not lyrics_data.get("lines"):
+            if not lyrics_data or (not lyrics_data.get("lines") and not lyrics_data.get("candidates")):
                 return
             if self.current_lyrics:
                 cur_src = str(self.current_lyrics.get("source") or "")
-                if ("Manual" in cur_src) or ("Custom" in cur_src):
+                if self.current_lyrics.get("pinned") or ("Manual" in cur_src) or ("Custom" in cur_src):
                     return
 
-        if lyrics_data and lyrics_data.get("lines"):
+        if isinstance(lyrics_data, dict) and isinstance(lyrics_data.get("candidates"), list):
+            self._current_lyric_candidates = list(lyrics_data["candidates"][:5])
+
+        is_uncertain = bool(isinstance(lyrics_data, dict) and lyrics_data.get("uncertain"))
+
+        if lyrics_data and lyrics_data.get("lines") and not is_uncertain:
             lyrics_data["req_title"] = req_title
             lyrics_data["req_artist"] = req_artist
             self.current_lyrics = lyrics_data
+            self._set_wrong_lyrics_alert(False)
             if lyrics_data.get("video_id"):
                 self.current_video_id = lyrics_data.get("video_id")
                 self._trigger_track_media_load()
-            self.settings["sync_offset"] = self._sanitize_sync_offset(lyrics_data.get("sync_offset"))
+            saved_off = self._lookup_saved_track_offset(
+                video_id=self.current_video_id,
+                title=req_title,
+                artist=req_artist,
+            )
+            if saved_off is not None:
+                eff_off = saved_off
+                self.current_lyrics["sync_offset"] = eff_off
+                self.current_lyrics["user_sync_offset"] = True
+            else:
+                eff_off = self._sanitize_sync_offset(lyrics_data.get("sync_offset"))
+            self.settings["sync_offset"] = eff_off
+            self._last_applied_sync_offset = eff_off
         elif not is_recheck:
             self.settings["sync_offset"] = 0.0
+            self._last_applied_sync_offset = 0.0
+            self._set_wrong_lyrics_alert(True)
+            status_key = "uncertain_lyrics" if is_uncertain else "no_lyrics_found"
             self.current_lyrics = {
                 "req_title": req_title,
                 "req_artist": req_artist,
                 "synced": False,
-                "lines": [{"time": 0.0, "text": tr(self._lang(), "no_lyrics_found")}]
+                "uncertain": is_uncertain,
+                "lines": [{"time": 0.0, "text": tr(self._lang(), status_key)}]
             }
 
+        self._rebuild_lyric_time_index()
         self.current_line_index = -99
         self.lbl_active_romaji.setText("")
         self.lbl_active_romaji.setVisible(False)
         self.lbl_active_trans.setText("")
         self.lbl_active_trans.setVisible(False)
 
-        # Snap immediately to exact live playback timestamp BEFORE kicking off priority translation!
         self._maybe_apply_mv_intro_offset()
         self.update_lyric_display()
         self._trigger_translation_if_needed()
-        # If auto-translated title yielded no lyrics & oEmbed original title is already resolved, retry once!
-        if (not lyrics_data or not lyrics_data.get("has_real_timestamps")) and not is_recheck:
+        if (not lyrics_data or is_uncertain or not lyrics_data.get("has_real_timestamps")) and not is_recheck:
             self._maybe_retry_lyrics_with_orig_title()
 
     # ---------------------------------------------------------
@@ -2515,23 +3083,42 @@ class LyricOverlayWindow(QWidget):
             self.lbl_next.setText("")
             self.lbl_next2.setText("")
             self.current_lyrics = None
+            self._lyric_line_times = []
+            self._current_lyric_candidates = []
+            self._resolved_ytdlp_meta = None
             self.current_video_id = None
             self._active_track_identity = None
-            self._track_gen += 1
+            self._track_debounce_timer.stop()
+            self._cancel_inflight_lyric_fetch()
+            self._track_gen = self._gen_tracker.cancel_all()
+            self._set_wrong_lyrics_alert(False)
             self._prev_track_gsmtc_bytes = None
             self._last_gsmtc_thumb_bytes = None
+            self.playback_clock.reset(0.0, is_playing=False, playback_rate=1.0, duration=0.0)
+            if hasattr(self, "seek_bar"):
+                self.seek_bar.set_progress(0.0, 0.0)
             self._reset_track_artwork(clear_display=True)
             self._sync_surrounding_lines_visibility(has_foreign_sub=False)
+            self._update_render_timer_state()
+            self._update_debug_hud()
             return
 
         new_title = (media_state.title or "").strip()
         new_artist = (media_state.artist or "").strip()
+        new_dur = float(getattr(media_state, "duration", 0.0) or 0.0)
+        new_app_id = str(getattr(media_state, "app_id", "") or "")
 
-        from modules.media_listener import is_browser_junk_title
-        if is_browser_junk_title(new_title, new_artist) and not media_state.is_playing:
+        if is_browser_junk_title(new_title, new_artist, new_app_id) and not media_state.is_playing:
+            return
+        skip_nm, _ = is_youtube_ad_or_non_music(new_title, new_artist, new_dur, new_app_id)
+        if skip_nm:
             return
 
-        info_text = f"{new_title} - {new_artist}" if new_artist else new_title
+        info_text = format_clean_display_title(
+            new_title,
+            new_artist,
+            ytdlp_meta=self._resolved_ytdlp_meta if self._active_track_identity == (new_title, new_artist) else None,
+        )
         self.lbl_song_info.setText(info_text)
 
         prev_id = self._active_track_identity
@@ -2544,10 +3131,13 @@ class LyricOverlayWindow(QWidget):
         )
 
         if song_changed:
-            print(f"[Overlay] Fetching lyrics async for: {new_title} - {new_artist}")
+            print(f"[Overlay] Track changed (debouncing 400ms): {new_title} - {new_artist}")
 
-            # Reset previous track state immediately so UI never freezes or shows stale lyrics/artwork
-            self._track_gen += 1
+            # Immediately cancel in-flight fetch & clear stale lyrics so rapid track switches NEVER show old lyrics!
+            self._track_debounce_timer.stop()
+            self._cancel_inflight_lyric_fetch()
+            track_dur = float(getattr(media_state, "duration", 0.0) or 0.0)
+            self._track_gen = self._gen_tracker.begin_track(new_title, new_artist, duration=track_dur)
             self._active_track_identity = (new_title, new_artist)
             self._prev_track_gsmtc_bytes = self._last_gsmtc_thumb_bytes
             self._last_gsmtc_thumb_bytes = None
@@ -2556,12 +3146,26 @@ class LyricOverlayWindow(QWidget):
             self._resolved_orig_title = ""
             self._resolved_orig_artist = ""
             self._orig_title_retried_gen = -1
+            self._resolved_ytdlp_meta = None
+            self._ytdlp_meta_retried_gen = -1
+            self._current_lyric_candidates = []
+            self._set_wrong_lyrics_alert(False)
             self.current_lyrics = None
+            self._lyric_line_times = []
             self.current_line_index = -99
+            self._track_offset_user_set = False
             self.settings["sync_offset"] = 0.0
+            self._last_applied_sync_offset = 0.0
+            self.playback_clock.reset(
+                position=media_state.position,
+                is_playing=media_state.is_playing,
+                playback_rate=media_state.playback_rate,
+                duration=media_state.duration,
+                captured_at=media_state.captured_at,
+            )
             self._reset_track_artwork(clear_display=True)
 
-            # Clear old song lyrics cleanly while background fetch runs (<0.5s)
+            # Clear old song lyrics cleanly while debounced fetch prepares
             loading_txt = tr(self._lang(), "fetching_lyrics")
             self.lbl_prev2.setText("")
             self.lbl_prev.setText("")
@@ -2575,36 +3179,45 @@ class LyricOverlayWindow(QWidget):
             self.lbl_next.setText("")
             self.lbl_next2.setText("")
 
-            # Apply GSMTC thumbnail only if genuinely fresh and not a Chrome/Google logo
             self._maybe_apply_gsmtc_thumbnail(media_state.thumbnail_bytes)
-
-            # Start fetching YouTube HD artwork/video AND lyrics in parallel background threads!
             self._trigger_track_media_load()
 
-            track_dur = float(getattr(media_state, "duration", 0.0) or 0.0)
-            self._dur_recheck_key = (new_title, int(round(track_dur / 5.0))) if track_dur > 30.0 else None
-            self._start_async_lyric_fetch(self._track_gen, new_title, new_artist, track_dur, is_recheck=False)
+            # Debounce lyric fetch 400ms so rapid next/prev clicks only query the final settled track
+            self._track_debounce_timer.start(self._gen_tracker.debounce_ms)
+            self._update_render_timer_state()
+            self._update_debug_hud()
         else:
+            self.playback_clock.calibrate(
+                gsmtc_pos=media_state.position,
+                captured_at=media_state.captured_at,
+                is_playing=media_state.is_playing,
+                playback_rate=media_state.playback_rate,
+                duration=media_state.duration,
+            )
             if not prev_req_artist and new_artist:
                 self._active_track_identity = (new_title, new_artist)
                 if self.current_lyrics:
                     self.current_lyrics["req_artist"] = new_artist
 
-            # Handle Chrome delayed duration update asynchronously (zero GUI freeze!)
             cur_dur = float(getattr(media_state, "duration", 0.0) or 0.0)
-            if self.current_lyrics and cur_dur > 30.0:
+            # If debounce is still pending and Chrome just reported the real track duration, fold it in!
+            if self._track_debounce_timer.isActive():
+                if self._gen_tracker.update_pending_duration(new_title, cur_dur):
+                    self._track_debounce_timer.start(160)
+            elif self.current_lyrics and cur_dur > 30.0:
                 src_str = str(self.current_lyrics.get("source") or "")
-                is_manual = ("Manual" in src_str) or ("Custom" in src_str)
+                is_manual = bool(self.current_lyrics.get("pinned")) or ("Manual" in src_str) or ("Custom" in src_str)
                 recheck_key = (new_title, int(round(cur_dur / 5.0)))
                 if not is_manual and recheck_key != self._dur_recheck_key:
                     fetched_dur = float(self.current_lyrics.get("track_duration") or 0.0)
-                    if fetched_dur <= 30.0 or abs(fetched_dur - cur_dur) > 10.0:
+                    if fetched_dur <= 30.0 or abs(fetched_dur - cur_dur) > 8.0:
                         self._dur_recheck_key = recheck_key
                         print(f"[Overlay] Re-aligning lyrics async to real video duration ({cur_dur:.1f}s) for: {new_title}")
                         self._start_async_lyric_fetch(self._track_gen, new_title, new_artist, cur_dur, is_recheck=True)
 
-            # Only consider GSMTC thumbnail while no higher-priority YouTube video artwork is loaded
             self._maybe_apply_gsmtc_thumbnail(media_state.thumbnail_bytes)
+            self._update_render_timer_state()
+            self.update_lyric_display()
 
     def set_custom_lyrics(self, lyrics_data: dict):
         if not lyrics_data or not lyrics_data.get("lines"):
@@ -2620,32 +3233,43 @@ class LyricOverlayWindow(QWidget):
             title = (lyrics_data.get("title") or "").strip()
             artist = (lyrics_data.get("artist") or "").strip()
             if title:
-                info_text = f"{title} - {artist}" if artist else f"{title}"
-                self.lbl_song_info.setText(info_text)
+                self.lbl_song_info.setText(format_clean_display_title(title, artist))
 
         self.current_lyrics = lyrics_data
+        self._rebuild_lyric_time_index()
         self.current_line_index = -99
-        self.settings["sync_offset"] = float(lyrics_data.get("sync_offset", 0.0) or 0.0)
+        self.settings["sync_offset"] = self._sanitize_sync_offset(lyrics_data.get("sync_offset"))
+        self._last_applied_sync_offset = float(self.settings["sync_offset"])
 
-        # Persist manually chosen lyric under EXACT raw title so '(Solo Version)' never collides with original!
+        # Persist manually chosen / pinned lyric under stable keys (video_id + parsed track+artist+duration)
         try:
             if self.current_media_state and self.current_media_state.title and self.lyrics_provider and self.lyrics_provider.cache:
                 raw_t = self.current_media_state.title.strip()
-                clean_t = self.lyrics_provider.clean_title(raw_t)
                 clean_a = (self.current_media_state.artist or "").strip()
-                if raw_t:
+                cur_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+                parsed_cur = parse_track_metadata(raw_t, clean_a, ytdlp_meta=self._resolved_ytdlp_meta)
+                self.current_lyrics["pinned"] = True
+                if hasattr(self.lyrics_provider.cache, "pin"):
+                    self.lyrics_provider.cache.pin(
+                        self.current_lyrics,
+                        video_id=self.current_video_id or lyrics_data.get("video_id") or "",
+                        track=parsed_cur.title or raw_t,
+                        artist=parsed_cur.artist_display or clean_a,
+                        duration=cur_dur,
+                        legacy_title=raw_t,
+                        legacy_artist=clean_a,
+                    )
+                else:
                     self.lyrics_provider.cache.set(raw_t, clean_a, self.current_lyrics)
-                has_ver = hasattr(self.lyrics_provider, "_extract_version_tags") and bool(self.lyrics_provider._extract_version_tags(raw_t))
-                if clean_t and clean_t != raw_t and not has_ver:
-                    self.lyrics_provider.cache.set(clean_t, clean_a, self.current_lyrics)
         except Exception:
             pass
+        self._set_wrong_lyrics_alert(False)
 
         # If search came from a YouTube URL, load that exact video & thumbnail asynchronously (zero GUI freeze!)
         custom_vid = lyrics_data.get("video_id")
         thumb_url = lyrics_data.get("thumbnail_url")
         if custom_vid or thumb_url:
-            self._track_gen += 1
+            self._track_gen = self._gen_tracker.cancel_all()
             self._reset_track_artwork(clear_display=True)
         if custom_vid:
             self.current_video_id = custom_vid
@@ -2706,12 +3330,306 @@ class LyricOverlayWindow(QWidget):
             self.lbl_next.setText(lines[idx + 1]["text"] if idx + 1 < len(lines) else "")
             self.lbl_next2.setText(lines[idx + 2]["text"] if idx + 2 < len(lines) else "")
 
+    # ---------------------------------------------------------
+    # Phase 1: Anchored 60fps Clock, Lookahead, Per-Device Offset,
+    # Global +/-50ms Hotkeys, Debug Telemetry HUD & Idle Power Save
+    # ---------------------------------------------------------
+    def _rebuild_lyric_time_index(self) -> None:
+        lines = (self.current_lyrics or {}).get("lines") or []
+        self._lyric_line_times = [float(ln.get("time", 0.0)) for ln in lines]
+
+    def get_active_device_offset_ms(self) -> int:
+        return resolve_device_offset_ms(
+            self.settings.get("device_offsets_ms"),
+            getattr(self, "_active_device_key", "default"),
+        )
+
+    def _get_lookahead_sec(self) -> float:
+        try:
+            ms = int(self.settings.get("lyric_lookahead_ms", 120) or 0)
+        except Exception:
+            ms = 120
+        return max(0.0, min(0.5, ms / 1000.0))
+
+    def _is_actively_playing(self) -> bool:
+        if getattr(self, "_playlist_active", False) and getattr(self, "_pl_audio_player", None) is not None:
+            return self._pl_audio_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        return bool(self.current_media_state is not None and self.current_media_state.is_playing)
+
+    def _update_render_timer_state(self) -> None:
+        """
+        Adaptive render/polling cadence:
+        - Hidden / minimized / during DWM drag: 0fps (sync_timer & vol_sync_timer completely stopped).
+        - Playing in Pill/Dock compact mode: lowered FPS (30fps Karaoke / 15fps Lyric) & slower volume poll.
+        - Playing in normal overlay: silky ~60fps (16ms) anchored on local PlaybackClock.
+        - Paused / idle: 0fps sync_timer, slow volume poll.
+        """
+        if not hasattr(self, "sync_timer") or self.sync_timer is None:
+            return
+        if getattr(self, "_in_size_move", False) or not self.isVisible():
+            self.sync_timer.stop()
+            if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
+                self.vol_sync_timer.stop()
+            return
+
+        playing = self._is_actively_playing()
+        is_compact_dock = (self._dock_mode != "off") or self.is_compact
+        if playing:
+            if is_compact_dock:
+                target_ms = 33 if self.display_mode == 3 else 66
+                vol_ms = 2000
+            else:
+                target_ms = 16
+                vol_ms = 500
+            if self.sync_timer.interval() != target_ms:
+                self.sync_timer.setInterval(target_ms)
+            if not self.sync_timer.isActive():
+                self.sync_timer.start(target_ms)
+            if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
+                if self.vol_sync_timer.interval() != vol_ms or not self.vol_sync_timer.isActive():
+                    self.vol_sync_timer.start(vol_ms)
+        else:
+            if self.sync_timer.isActive():
+                self.sync_timer.stop()
+            vol_ms = 3000 if is_compact_dock else 1500
+            if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
+                if self.vol_sync_timer.interval() != vol_ms or not self.vol_sync_timer.isActive():
+                    self.vol_sync_timer.start(vol_ms)
+
+    def _get_track_offset_keys(
+        self,
+        video_id: Optional[str] = None,
+        title: Optional[str] = None,
+        artist: Optional[str] = None,
+    ) -> List[str]:
+        keys: List[str] = []
+        vid = (video_id or getattr(self, "current_video_id", None) or "").strip()
+        if vid:
+            keys.append(f"vid:{vid}")
+        t = (title if title is not None else (self.current_media_state.title if self.current_media_state else "") or "").strip().lower()
+        a = (artist if artist is not None else (self.current_media_state.artist if self.current_media_state else "") or "").strip().lower()
+        if t:
+            keys.append(f"trk:{t}|{a}")
+        return keys
+
+    def _lookup_saved_track_offset(
+        self,
+        video_id: Optional[str] = None,
+        title: Optional[str] = None,
+        artist: Optional[str] = None,
+    ) -> Optional[float]:
+        store = self.settings.get("track_offsets")
+        if not isinstance(store, dict):
+            return None
+        for k in self._get_track_offset_keys(video_id=video_id, title=title, artist=artist):
+            if k in store:
+                return self._sanitize_sync_offset(store[k])
+        return None
+
+    def _persist_track_offset(self, offset_sec: float, emit_autosave: bool = True) -> None:
+        offset_sec = round(self._sanitize_sync_offset(offset_sec), 3)
+        self.settings["sync_offset"] = offset_sec
+        self._last_applied_sync_offset = offset_sec
+
+        # Save into settings["track_offsets"] keyed by video_id and track key (bounded to 500 entries)
+        keys = self._get_track_offset_keys()
+        if keys:
+            store = dict(self.settings.get("track_offsets") or {})
+            for k in keys:
+                store[k] = offset_sec
+            if len(store) > 500:
+                excess = len(store) - 500
+                for old_k in list(store.keys())[:excess]:
+                    store.pop(old_k, None)
+            self.settings["track_offsets"] = store
+
+        # Continue persisting on current_lyrics & lyrics cache for full backward compatibility
+        if self.current_lyrics:
+            self.current_lyrics["sync_offset"] = offset_sec
+            self.current_lyrics["user_sync_offset"] = True
+            try:
+                if self.current_media_state and self.current_media_state.title and self.lyrics_provider and self.lyrics_provider.cache:
+                    raw_t = self.current_media_state.title.strip()
+                    clean_a = (self.current_media_state.artist or "").strip()
+                    self.lyrics_provider.cache.set(raw_t, clean_a, self.current_lyrics)
+                    clean_t = self.lyrics_provider.clean_title(raw_t)
+                    has_ver = hasattr(self.lyrics_provider, "_extract_version_tags") and bool(
+                        self.lyrics_provider._extract_version_tags(raw_t)
+                    )
+                    if clean_t and clean_t != raw_t and not has_ver:
+                        self.lyrics_provider.cache.set(clean_t, clean_a, self.current_lyrics)
+            except Exception:
+                pass
+
+        if emit_autosave:
+            self.settings_autosave.emit(self.settings)
+
+    def adjust_track_offset_ms(self, delta_ms: int) -> float:
+        """Adjusts current track sync_offset by delta_ms (e.g. +/-50ms), persists it, and flashes overlay toast."""
+        cur_sec = self._sanitize_sync_offset(self.settings.get("sync_offset"))
+        new_sec = round(max(-45.0, min(75.0, cur_sec + (float(delta_ms) / 1000.0))), 3)
+        self._track_offset_user_set = True
+        self._persist_track_offset(new_sec, emit_autosave=True)
+        self._show_offset_toast(new_sec)
+        self.update_lyric_display()
+        print(f"[Sync Hotkey] Track offset adjusted by {delta_ms:+d}ms -> {new_sec:+.3f}s")
+        return new_sec
+
+    def reset_track_offset_ms(self) -> float:
+        """Resets current track sync_offset to 0.0s, persists it, and flashes overlay toast."""
+        self._track_offset_user_set = True
+        self._persist_track_offset(0.0, emit_autosave=True)
+        self._show_offset_toast(0.0)
+        self.update_lyric_display()
+        print("[Sync Hotkey] Track offset reset to 0ms")
+        return 0.0
+
+    def _position_offset_toast(self) -> None:
+        if not hasattr(self, "lbl_offset_toast") or not hasattr(self, "container"):
+            return
+        self.lbl_offset_toast.adjustSize()
+        cw = max(120, self.container.width())
+        tw = min(cw - 24, max(130, self.lbl_offset_toast.sizeHint().width() + 14))
+        th = max(26, self.lbl_offset_toast.sizeHint().height())
+        tx = max(12, (cw - tw) // 2)
+        ty = 40
+        self.lbl_offset_toast.setGeometry(tx, ty, tw, th)
+
+    def _show_offset_toast(self, offset_sec: float) -> None:
+        ms_int = int(round(offset_sec * 1000.0))
+        self._show_status_toast(tr(self._lang(), "offset_toast", ms=ms_int), duration_ms=1600)
+
+    def _show_status_toast(self, text: str, duration_ms: int = 2000) -> None:
+        if not hasattr(self, "lbl_offset_toast"):
+            return
+        self.lbl_offset_toast.setText(str(text or ""))
+        self._position_offset_toast()
+        self.lbl_offset_toast.setVisible(True)
+        self.lbl_offset_toast.raise_()
+        if hasattr(self, "_offset_toast_timer"):
+            self._offset_toast_timer.start(max(600, int(duration_ms)))
+
+    def toggle_debug_overlay(self) -> bool:
+        """Toggles the Ctrl+Shift+D real-time sync telemetry overlay."""
+        self._debug_overlay_visible = not getattr(self, "_debug_overlay_visible", False)
+        if hasattr(self, "lbl_debug_hud"):
+            self.lbl_debug_hud.setVisible(self._debug_overlay_visible)
+            if self._debug_overlay_visible:
+                self._update_debug_hud()
+                self.lbl_debug_hud.raise_()
+        print(f"[Debug HUD] {'ON' if self._debug_overlay_visible else 'OFF'}")
+        return self._debug_overlay_visible
+
+    def _position_debug_hud(self) -> None:
+        if not hasattr(self, "lbl_debug_hud") or not hasattr(self, "container"):
+            return
+        self.lbl_debug_hud.adjustSize()
+        sh = self.lbl_debug_hud.sizeHint()
+        max_w = max(180, self.container.width() - 24)
+        self.lbl_debug_hud.setGeometry(12, 40, min(max_w, sh.width() + 6), sh.height() + 4)
+
+    def _update_debug_hud(self, local_pos: Optional[float] = None) -> None:
+        if not getattr(self, "_debug_overlay_visible", False) or not hasattr(self, "lbl_debug_hud"):
+            return
+        ms = self.current_media_state
+        clk = self.playback_clock
+        dev_ms = self.get_active_device_offset_ms()
+        trk_ms = int(round(self._sanitize_sync_offset(self.settings.get("sync_offset")) * 1000.0))
+        look_ms = int(round(self._get_lookahead_sec() * 1000.0))
+        timer_lbl = f"{int(round(1000.0 / max(1, self.sync_timer.interval())))}fps" if (hasattr(self, "sync_timer") and self.sync_timer.isActive()) else "IDLE"
+        dev_short = (getattr(self, "_active_device_name", "") or "Default")[:22]
+
+        if ms is None:
+            txt = (
+                f"[SYNC DEBUG | Ctrl+Shift+D]\n"
+                f"State : NO MEDIA | Timer: {timer_lbl}\n"
+                f"Offset: trk={trk_ms:+d}ms  dev={dev_ms:+d}ms ({dev_short})  look=+{look_ms}ms"
+            )
+        else:
+            now_m = time.monotonic()
+            loc = clk.get_position(now_mono=now_m) if local_pos is None else float(local_pos)
+            gsmtc_comp = ms.get_current_position(now_mono=now_m)
+            live_drift_ms = (gsmtc_comp - loc) * 1000.0
+            upd_age = ms.get_live_upd_age()
+            upd_str = f"{upd_age:.2f}s" if upd_age is not None else "n/a"
+            play_str = "PLAY" if ms.is_playing else "PAUSE"
+            src_str = "playlist" if self._playlist_active else str(getattr(ms, "source_event", "poll"))
+            txt = (
+                f"[SYNC DEBUG | {play_str} | {src_str} | {timer_lbl}]\n"
+                f"GSMTC : raw={ms.raw_position:7.3f}s  comp={gsmtc_comp:7.3f}s  upd_age={upd_str}\n"
+                f"Clock : loc={loc:7.3f}s  drift={live_drift_ms:+6.1f}ms  mode={clk.last_mode} ({clk.slew_remaining * 1000.0:+.0f}ms)\n"
+                f"Rate  : {clk.playback_rate:.2f}x | Line #{self.current_line_index}\n"
+                f"Offset: trk={trk_ms:+d}ms  dev={dev_ms:+d}ms ({dev_short})  look=+{look_ms}ms"
+            )
+        self.lbl_debug_hud.setText(txt)
+        self._position_debug_hud()
+        self.lbl_debug_hud.raise_()
+
+    def _register_global_hotkeys(self) -> None:
+        """
+        Registers conflict-free Win32 global hotkeys:
+        - Ctrl+Alt+Shift+Left  (-50ms)
+        - Ctrl+Alt+Shift+Right (+50ms)
+        - Ctrl+Alt+Shift+Down  (reset 0ms)
+        Avoids Intel GPU screen rotation (Ctrl+Alt+Arrows), Chrome shortcuts, and European AltGr layouts.
+        Can be disabled entirely in Settings (enable_global_hotkeys = False) for mouse-only operation.
+        """
+        if sys.platform != "win32":
+            return
+        if not bool(self.settings.get("enable_global_hotkeys", True)):
+            self._unregister_global_hotkeys()
+            return
+        app_inst = QApplication.instance()
+        if app_inst is not None and app_inst.platformName().lower() == "offscreen":
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            mods = _MOD_CONTROL | _MOD_ALT | _MOD_SHIFT | _MOD_NOREPEAT
+            specs = (
+                (_HK_OFFSET_MINUS, mods, _VK_LEFT, "Ctrl+Alt+Shift+Left"),
+                (_HK_OFFSET_PLUS, mods, _VK_RIGHT, "Ctrl+Alt+Shift+Right"),
+                (_HK_OFFSET_RESET, mods, _VK_DOWN, "Ctrl+Alt+Shift+Down"),
+                (_HK_GHOST_TOGGLE, mods, _VK_G, "Ctrl+Alt+Shift+G"),
+            )
+            for hk_id, hk_mod, hk_vk, label in specs:
+                if hk_id in self._hotkeys_registered:
+                    continue
+                ok = bool(ctypes.windll.user32.RegisterHotKey(hwnd, hk_id, hk_mod, hk_vk))
+                if ok:
+                    self._hotkeys_registered.add(hk_id)
+                else:
+                    print(f"[Sync Hotkey Warning] Could not register global hotkey {label} (may be in use)")
+        except Exception as e:
+            print(f"[Sync Hotkey Error] RegisterHotKey failed: {e}")
+
+    def _unregister_global_hotkeys(self) -> None:
+        if sys.platform != "win32" or not getattr(self, "_hotkeys_registered", None):
+            return
+        try:
+            hwnd = int(self.winId())
+            for hk_id in list(self._hotkeys_registered):
+                try:
+                    ctypes.windll.user32.UnregisterHotKey(hwnd, hk_id)
+                except Exception:
+                    pass
+            self._hotkeys_registered.clear()
+        except Exception:
+            pass
+
+    def _on_global_hotkey(self, hk_id: int) -> None:
+        if hk_id == _HK_OFFSET_MINUS:
+            self.adjust_track_offset_ms(-50)
+        elif hk_id == _HK_OFFSET_PLUS:
+            self.adjust_track_offset_ms(+50)
+        elif hk_id == _HK_OFFSET_RESET:
+            self.reset_track_offset_ms()
+        elif hk_id == _HK_GHOST_TOGGLE:
+            self.toggle_lock()
+
     def _get_audio_latency_comp(self) -> float:
-        """
-        Chrome/Edge HTMLMediaElement already compensates for Windows WASAPI & Bluetooth audio output
-        buffer latency before reporting timeline.position to GSMTC. Using 0.0 keeps lyrics locked
-        dead-on with the vocalist without lagging behind YouTube!
-        """
+        """Legacy compatibility shim; per-device offset is now applied explicitly via get_active_device_offset_ms()."""
         return 0.0
 
     def update_lyric_display(self):
@@ -2723,31 +3641,57 @@ class LyricOverlayWindow(QWidget):
             print(f"[Overlay Sync Error] {e}")
 
     def _update_lyric_display_inner(self):
-        # Built-in YouTube Playlist mode: lock MediaState directly onto the master QMediaPlayer audio clock (0ms drift!)
+        now_m = time.monotonic()
+        # Built-in YouTube Playlist mode: lock PlaybackClock directly onto the master QMediaPlayer audio clock (0ms drift!)
         if self._playlist_active and self._pl_audio_player and self.current_media_state:
             p_state = self._pl_audio_player.playbackState()
             is_pl = (p_state == QMediaPlayer.PlaybackState.PlayingState)
             pos_ms = self._pl_audio_player.position()
             dur_ms = self._pl_audio_player.duration()
+            pos_sec = max(0.0, pos_ms / 1000.0)
+            dur_sec = (dur_ms / 1000.0) if dur_ms > 1000 else float(self.current_media_state.duration or 0.0)
             self.current_media_state.is_playing = is_pl
-            self.current_media_state.position = max(0.0, pos_ms / 1000.0)
-            self.current_media_state.captured_at = time.monotonic()
+            self.current_media_state.position = pos_sec
+            self.current_media_state.raw_position = pos_sec
+            self.current_media_state.captured_at = now_m
             if dur_ms > 1000:
-                self.current_media_state.duration = dur_ms / 1000.0
+                self.current_media_state.duration = dur_sec
+            self.playback_clock.calibrate(
+                gsmtc_pos=pos_sec,
+                captured_at=now_m,
+                is_playing=is_pl,
+                playback_rate=1.0,
+                duration=dur_sec,
+                force_snap=True,
+                now_mono=now_m,
+            )
 
         if not self.current_media_state:
+            self._update_debug_hud()
             return
 
+        local_pos = self.playback_clock.get_position(now_mono=now_m)
+
+        # Update thin ~2px bottom progress seek bar & Play/Pause icon state
+        if hasattr(self, "seek_bar"):
+            dur_val = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+            self.seek_bar.set_progress(local_pos, dur_val)
+        is_pl_now = bool(self.current_media_state.is_playing)
+        if getattr(self, "_last_play_btn_state", None) != is_pl_now and hasattr(self, "btn_play"):
+            self._last_play_btn_state = is_pl_now
+            self.btn_play.setIcon(IconFactory.create_icon("pause" if is_pl_now else "play", "#ffffff", 12))
+
         # Keep video smoothly synced in Mode 1 and Mode 3 (Karaoke when Video is ON)
-        if self.display_mode == 1 or (self.display_mode == 3 and self.karaoke_show_video):
-            raw_pos = self.current_media_state.get_current_position()
-            self.video_display.sync_to_media(raw_pos, self.current_media_state.is_playing)
+        if self._dock_mode == "off" and (self.display_mode == 1 or (self.display_mode == 3 and self.karaoke_show_video)):
+            self.video_display.sync_to_media(local_pos, self.current_media_state.is_playing)
 
         if not self.current_lyrics:
+            self._update_debug_hud(local_pos=local_pos)
             return
 
         lines = self.current_lyrics.get("lines", [])
         if not lines:
+            self._update_debug_hud(local_pos=local_pos)
             return
 
         synced = self.current_lyrics.get("synced", False)
@@ -2761,20 +3705,18 @@ class LyricOverlayWindow(QWidget):
             self._update_active_translation_label(-1)
             self.lbl_next.setText("")
             self.lbl_next2.setText("")
+            self._update_debug_hud(local_pos=local_pos)
             return
 
-        current_time = (
-            self.current_media_state.get_current_position()
-            - self._get_audio_latency_comp()
-            + float(self.settings.get("sync_offset") or 0.0)
-        )
+        if len(self._lyric_line_times) != len(lines):
+            self._rebuild_lyric_time_index()
 
-        active_idx = -1
-        for i, line in enumerate(lines):
-            if current_time >= line["time"]:
-                active_idx = i
-            else:
-                break
+        track_offset = self._sanitize_sync_offset(self.settings.get("sync_offset"))
+        dev_offset_ms = self.get_active_device_offset_ms()
+        effective_time = compute_effective_lyric_time(local_pos, track_offset, dev_offset_ms)
+        lookahead_sec = self._get_lookahead_sec()
+
+        active_idx = find_active_line_index(self._lyric_line_times, effective_time, lookahead_sec=lookahead_sec)
 
         if active_idx != self.current_line_index:
             self.current_line_index = active_idx
@@ -2805,9 +3747,11 @@ class LyricOverlayWindow(QWidget):
             self.lbl_next.setText(next_text)
             self.lbl_next2.setText(next2_text)
 
-        # Feed real-time song position on every tick so Mode 3 Karaoke lights up word-by-word at exact tempo
+        # Feed real-time song position (without lookahead so word sweep begins on exact beat) to Karaoke widget
         if self.display_mode == 3 and hasattr(self, "karaoke_widget"):
-            self.karaoke_widget.set_playback_time(current_time)
+            self.karaoke_widget.set_playback_time(effective_time)
+
+        self._update_debug_hud(local_pos=local_pos)
 
     def _update_bottom_bar_labels(self):
         """Adapts bottom control button labels cleanly across wide Mode 1/3 and narrow Mode 2."""
@@ -2839,6 +3783,7 @@ class LyricOverlayWindow(QWidget):
                 self._pl_audio_player.play()
                 if self.current_media_state:
                     self.current_media_state.is_playing = True
+            self._update_render_timer_state()
             self.update_lyric_display()
             return
         if self.media_listener:
@@ -2857,8 +3802,10 @@ class LyricOverlayWindow(QWidget):
             target_sec = target_ms / 1000.0
             if self.current_media_state:
                 self.current_media_state.position = target_sec
+                self.current_media_state.raw_position = target_sec
                 self.current_media_state.created_at = time.time()
                 self.current_media_state.captured_at = time.monotonic()
+            self.playback_clock.seek_immediate(target_sec)
             if hasattr(self, "video_display") and self.video_display:
                 self.video_display.seek_immediate(target_sec)
             self.update_lyric_display()
@@ -2867,16 +3814,54 @@ class LyricOverlayWindow(QWidget):
         if self.media_listener:
             self.media_listener.send_control("seek_relative", delta_sec)
 
-        # Optimistic instant UI & embedded video snap (<16ms) before GSMTC next poll confirms!
+        # Optimistic instant UI & embedded video snap (<16ms) before GSMTC next event confirms!
         if self.current_media_state:
-            curr = self.current_media_state.get_current_position()
+            curr = self.playback_clock.get_position()
             target = max(0.0, curr + delta_sec)
             dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
             if dur > 1.0:
                 target = min(dur - 0.5, target)
             self.current_media_state.position = target
+            self.current_media_state.raw_position = target
             self.current_media_state.created_at = time.time()
             self.current_media_state.captured_at = time.monotonic()
+            self.playback_clock.seek_immediate(target)
+            if hasattr(self, "video_display") and self.video_display:
+                self.video_display.seek_immediate(target)
+            self.update_lyric_display()
+
+    def seek_media_absolute(self, target_sec: float):
+        """Seeks the active track directly to target_sec (called by the ~2px bottom ThinSeekBar)."""
+        target = max(0.0, float(target_sec or 0.0))
+        if self._playlist_active and self._pl_audio_player:
+            dur_ms = self._pl_audio_player.duration()
+            target_ms = int(round(target * 1000.0))
+            if dur_ms > 1000:
+                target_ms = max(0, min(dur_ms - 400, target_ms))
+            self._pl_audio_player.setPosition(target_ms)
+            sec = target_ms / 1000.0
+            if self.current_media_state:
+                self.current_media_state.position = sec
+                self.current_media_state.raw_position = sec
+                self.current_media_state.created_at = time.time()
+                self.current_media_state.captured_at = time.monotonic()
+            self.playback_clock.seek_immediate(sec)
+            if hasattr(self, "video_display") and self.video_display:
+                self.video_display.seek_immediate(sec)
+            self.update_lyric_display()
+            return
+
+        if self.current_media_state:
+            dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+            if dur > 1.0:
+                target = min(dur - 0.4, target)
+            if self.media_listener:
+                self.media_listener.send_control("seek_absolute", target)
+            self.current_media_state.position = target
+            self.current_media_state.raw_position = target
+            self.current_media_state.created_at = time.time()
+            self.current_media_state.captured_at = time.monotonic()
+            self.playback_clock.seek_immediate(target)
             if hasattr(self, "video_display") and self.video_display:
                 self.video_display.seek_immediate(target)
             self.update_lyric_display()
@@ -2924,11 +3909,6 @@ class LyricOverlayWindow(QWidget):
         }
 
     def _emit_playlist_state(self):
-        if hasattr(self, "btn_playlist"):
-            if self._playlist_active:
-                self.btn_playlist.set_icon_state("playlist", "#38bdf8", "#7dd3fc")
-            else:
-                self.btn_playlist.set_icon_state("playlist", "#cbd5e1", "#ffffff")
         self.playlist_state_changed.emit(self.get_playlist_state())
 
     def set_playlist_shuffle(self, enabled: bool):
@@ -2965,18 +3945,29 @@ class LyricOverlayWindow(QWidget):
         dur = float(track.get("duration") or 0.0)
 
         # Reset active track visuals, lyrics & audio player cleanly
-        self._track_gen += 1
+        self._track_debounce_timer.stop()
+        self._cancel_inflight_lyric_fetch()
+        self._track_gen = self._gen_tracker.cancel_all()
         self._active_track_identity = (title, artist)
         self.current_video_id = vid
         self._pending_yt_intro_sec = 0.0
         self._resolved_orig_title = ""
         self._resolved_orig_artist = ""
         self._orig_title_retried_gen = -1
+        self._resolved_ytdlp_meta = None
+        self._ytdlp_meta_retried_gen = -1
+        self._current_lyric_candidates = []
+        self._set_wrong_lyrics_alert(False)
         self.current_lyrics = None
+        self._lyric_line_times = []
         self.current_line_index = -99
+        self._track_offset_user_set = False
         self.settings["sync_offset"] = 0.0
+        self._last_applied_sync_offset = 0.0
+        self.playback_clock.reset(0.0, is_playing=False, playback_rate=1.0, duration=dur)
         self._reset_track_artwork(clear_display=True)
         self.set_playlist_pill(playlist_dict)
+        self._update_render_timer_state()
 
         if self._pl_audio_player:
             self._pl_audio_player.stop()
@@ -2992,8 +3983,8 @@ class LyricOverlayWindow(QWidget):
         )
 
         pl_tag = f"[{idx + 1}/{len(tracks)}] "
-        info_text = f"{pl_tag}{title} - {artist}" if artist else f"{pl_tag}{title}"
-        self.lbl_song_info.setText(info_text)
+        clean_disp = format_clean_display_title(title, artist)
+        self.lbl_song_info.setText(f"{pl_tag}{clean_disp}")
 
         loading_txt = tr(self._lang(), "fetching_lyrics")
         self.lbl_prev2.setText("")
@@ -3010,7 +4001,7 @@ class LyricOverlayWindow(QWidget):
 
         # Start async lyrics fetch immediately in parallel with YouTube stream resolution!
         self._dur_recheck_key = (title, int(round(dur / 5.0))) if dur > 30.0 else None
-        self._start_async_lyric_fetch(self._track_gen, title, artist, dur, is_recheck=False)
+        self._start_async_lyric_fetch(self._track_gen, title, artist, dur, is_recheck=False, video_id=vid)
 
         # Resolve audio + video HLS streams & HD artwork in ONE background yt-dlp worker
         self._pl_stream_req_id += 1
@@ -3063,6 +4054,13 @@ class LyricOverlayWindow(QWidget):
         self._pl_cached_video_id = vid
         self._pl_cached_video_url = video_url
 
+        # Capture structured yt-dlp track/artist/album metadata when available
+        yt_track = str(info.get("track") or "").strip()
+        yt_t_art = str(info.get("track_artist") or "").strip()
+        yt_album = str(info.get("album") or "").strip()
+        if yt_track or yt_t_art or yt_album:
+            self._resolved_ytdlp_meta = {"track": yt_track, "artist": yt_t_art, "album": yt_album}
+
         # Recover true untranslated YouTube title (e.g. 'Hằng ssi - NHẸ BUÔNG' when playlist flat title was auto-translated!)
         orig_t = str(info.get("title") or "").strip()
         orig_a = str(info.get("artist") or "").strip()
@@ -3079,12 +4077,16 @@ class LyricOverlayWindow(QWidget):
                         self._playlist_tracks[self._playlist_index]["artist"] = orig_a
                 pl_tag = f"[{self._playlist_index + 1}/{len(self._playlist_tracks)}] "
                 disp_a = orig_a or self.current_media_state.artist
-                self.lbl_song_info.setText(f"{pl_tag}{orig_t} - {disp_a}" if disp_a else f"{pl_tag}{orig_t}")
-                # Force lyric re-fetch with the true untranslated title!
+                clean_disp = format_clean_display_title(orig_t, disp_a, ytdlp_meta=self._resolved_ytdlp_meta)
+                self.lbl_song_info.setText(f"{pl_tag}{clean_disp}")
+                # Force lyric re-fetch with the true untranslated title & structured yt-dlp metadata!
                 if not (self.current_lyrics and self.current_lyrics.get("has_real_timestamps")):
                     self._orig_title_retried_gen = self._track_gen
                     eff_dur = dur if dur > 10.0 else float(self.current_media_state.duration or 0.0)
-                    self._start_async_lyric_fetch(self._track_gen, orig_t, disp_a, eff_dur, is_recheck=True)
+                    self._start_async_lyric_fetch(
+                        self._track_gen, orig_t, disp_a, eff_dur,
+                        is_recheck=True, video_id=vid or "", ytdlp_meta=self._resolved_ytdlp_meta
+                    )
 
         if self.current_media_state and dur > 10.0:
             self.current_media_state.duration = dur
@@ -3092,10 +4094,14 @@ class LyricOverlayWindow(QWidget):
         if self._pl_audio_player and audio_url:
             self._pl_audio_player.setSource(QUrl(audio_url))
             self._pl_audio_player.play()
+            now_m = time.monotonic()
             if self.current_media_state:
                 self.current_media_state.is_playing = True
                 self.current_media_state.position = 0.0
-                self.current_media_state.captured_at = time.monotonic()
+                self.current_media_state.raw_position = 0.0
+                self.current_media_state.captured_at = now_m
+            self.playback_clock.reset(0.0, is_playing=True, playback_rate=1.0, duration=dur, captured_at=now_m)
+            self._update_render_timer_state()
 
         wants_video = (self.display_mode == 1) or (self.display_mode == 3 and self.karaoke_show_video)
         if hasattr(self, "video_display") and self.video_display:
@@ -3128,6 +4134,12 @@ class LyricOverlayWindow(QWidget):
                     self.video_display.seek_immediate(0.0)
             else:
                 QTimer.singleShot(250, lambda: self.play_next_playlist_track(manual=False))
+
+    def _on_pl_playback_state_changed(self, _state):
+        if not self._playlist_active:
+            return
+        self._update_render_timer_state()
+        self.update_lyric_display()
 
     def _on_pl_audio_error(self, err, err_str):
         print(f"[PlaylistAudio Error] {err}: {err_str}")
@@ -3221,22 +4233,16 @@ class LyricOverlayWindow(QWidget):
 
         target_time = lines[target_idx]["time"]
         if self.current_media_state:
-            raw_pos = self.current_media_state.get_current_position() - self._get_audio_latency_comp()
-            needed_offset = max(-45.0, min(75.0, round(target_time - raw_pos, 2)))
-            self.settings["sync_offset"] = needed_offset
+            base_pos = self.playback_clock.get_position() + (self.get_active_device_offset_ms() / 1000.0)
+            needed_offset = max(-45.0, min(75.0, round(target_time - base_pos, 2)))
+            self._track_offset_user_set = True
+            self._persist_track_offset(needed_offset, emit_autosave=True)
 
-            if self.current_lyrics:
-                self.current_lyrics["sync_offset"] = needed_offset
-                self.current_lyrics["user_sync_offset"] = True
-                raw_t = self.current_media_state.title.strip()
-                clean_t = self.lyrics_provider.clean_title(raw_t)
-                clean_a = self.current_media_state.artist.strip()
-                if self.lyrics_provider.cache:
-                    self.lyrics_provider.cache.set(raw_t, clean_a, self.current_lyrics)
-                    if clean_t and clean_t != raw_t:
-                        self.lyrics_provider.cache.set(clean_t, clean_a, self.current_lyrics)
-
-            info_prefix = f"{self.current_media_state.title} - {self.current_media_state.artist}"
+            info_prefix = format_clean_display_title(
+                self.current_media_state.title,
+                self.current_media_state.artist,
+                ytdlp_meta=self._resolved_ytdlp_meta,
+            )
             self.lbl_song_info.setText(
                 f"{info_prefix}  ({tr(self._lang(), 'sync_saved', idx=target_idx + 1, off=needed_offset)})"
             )
@@ -3254,23 +4260,44 @@ class LyricOverlayWindow(QWidget):
 
     def toggle_lock(self):
         self.is_locked = not self.is_locked
+        lang = self._lang()
+        want_ghost = bool(self.is_locked and self.settings.get("ghost_mode_on_lock", True))
+        app_inst = QApplication.instance()
+        is_offscreen = (app_inst is not None and app_inst.platformName().lower() == "offscreen")
+        if not is_offscreen:
+            try:
+                set_click_through(int(self.winId()), want_ghost)
+            except Exception:
+                pass
+        self._ghost_active = want_ghost
+
         if self.is_locked:
             self.btn_lock.set_icon_state("lock", normal_color="#f59e0b", hover_color="#fbbf24")
-            self.btn_lock.setToolTip("Cửa sổ đang bị khóa. Nhấn để mở khóa di chuyển.")
-            self.lbl_song_info.setText("(Đã khóa vị trí) " + self.lbl_song_info.text().replace("(Đã khóa vị trí) ", ""))
+            self.btn_lock.setToolTip(tr(lang, "tip_locked"))
             self.size_grip.setVisible(False)
             self.setCursor(Qt.CursorShape.ArrowCursor)
+            if want_ghost:
+                self._show_status_toast(tr(lang, "ghost_on_toast"), duration_ms=2600)
+                if not bool(self.settings.get("always_show_controls", False)):
+                    self.set_controls_visible(False, animate=True)
         else:
             self.btn_lock.set_icon_state("unlock", normal_color="#cbd5e1", hover_color="#ffffff")
-            self.btn_lock.setToolTip("Vị trí đang mở khóa. Bạn có thể kéo thả cửa sổ.")
-            self.lbl_song_info.setText(self.lbl_song_info.text().replace("(Đã khóa vị trí) ", ""))
-            self.size_grip.setVisible(True)
+            self.btn_lock.setToolTip(tr(lang, "tip_lock"))
+            self.size_grip.setVisible(not self.is_fullscreen)
+            self._show_status_toast(tr(lang, "ghost_off_toast"), duration_ms=1800)
 
     def on_bt_battery_updated(self, state):
-        """Updates Bluetooth headphone battery pill & Left/Right connection indicator."""
+        """Updates inline Bluetooth headphone battery inside the merged audio chip."""
         self.current_bt_state = state
         if not state or not state.connected:
-            self.bt_pill.setVisible(False)
+            self._bt_tooltip_summary = ""
+            if hasattr(self, "lbl_bt_batt_icon"):
+                self.lbl_bt_batt_icon.setVisible(False)
+            if hasattr(self, "lbl_bt_text"):
+                self.lbl_bt_text.setText("")
+                self.lbl_bt_text.setVisible(False)
+            self._refresh_audio_chip_tooltip(self._active_device_name)
+            self.update_volume_icon(self._cur_vol_pct, self._cur_vol_muted, self._active_device_name)
             return
 
         # Choose battery icon & color based on minimum active battery %
@@ -3288,13 +4315,13 @@ class LyricOverlayWindow(QWidget):
                 batt_key = "battery_0"
 
             if min_pct >= 50:
-                batt_color = "#4ade80"  # Green
+                batt_color = "#4ade80"
             elif min_pct >= 20:
-                batt_color = "#fbbf24"  # Amber
+                batt_color = "#fbbf24"
             else:
-                batt_color = "#f43f5e"  # Red
+                batt_color = "#f43f5e"
 
-            self.lbl_bt_batt_icon.setPixmap(IconFactory.create_pixmap(batt_key, batt_color, 14))
+            self.lbl_bt_batt_icon.setPixmap(IconFactory.create_pixmap(batt_key, batt_color, 13))
             self.lbl_bt_batt_icon.setVisible(True)
         else:
             self.lbl_bt_batt_icon.setVisible(False)
@@ -3303,114 +4330,414 @@ class LyricOverlayWindow(QWidget):
         if state.has_lr_split:
             l_on = state.left_connected and state.left_battery is not None
             r_on = state.right_connected and state.right_battery is not None
-
             if l_on and r_on:
                 l_chg = "+" if state.left_charging else ""
                 r_chg = "+" if state.right_charging else ""
                 self.lbl_bt_text.setText(f"L {state.left_battery}%{l_chg} | R {state.right_battery}%{r_chg}")
-                tip = (
-                    f"{dev_name}\n"
-                    f"Đang kết nối: Cả 2 bên (Trái & Phải)\n"
-                    f"- Tai trái (L): {state.left_battery}%\n"
-                    f"- Tai phải (R): {state.right_battery}%"
-                )
+                tip = f"{dev_name}: L {state.left_battery}% | R {state.right_battery}%"
             elif l_on:
                 l_chg = "+" if state.left_charging else ""
-                self.lbl_bt_text.setText(f"Trái {state.left_battery}%{l_chg}")
-                tip = (
-                    f"{dev_name}\n"
-                    f"Đang kết nối: Chỉ tai nghe bên TRÁI\n"
-                    f"- Pin tai trái (L): {state.left_battery}%"
-                )
+                self.lbl_bt_text.setText(f"L {state.left_battery}%{l_chg}")
+                tip = f"{dev_name}: L {state.left_battery}%"
             elif r_on:
                 r_chg = "+" if state.right_charging else ""
-                self.lbl_bt_text.setText(f"Phải {state.right_battery}%{r_chg}")
-                tip = (
-                    f"{dev_name}\n"
-                    f"Đang kết nối: Chỉ tai nghe bên PHẢI\n"
-                    f"- Pin tai phải (R): {state.right_battery}%"
-                )
+                self.lbl_bt_text.setText(f"R {state.right_battery}%{r_chg}")
+                tip = f"{dev_name}: R {state.right_battery}%"
+            elif state.overall_battery is not None:
+                self.lbl_bt_text.setText(f"{state.overall_battery}%")
+                tip = f"{dev_name}: {state.overall_battery}%"
             else:
-                # Fallback if split reported neither active
-                if state.overall_battery is not None:
-                    self.lbl_bt_text.setText(f"{state.overall_battery}%")
-                    tip = f"{dev_name}\nPin tai nghe: {state.overall_battery}%"
-                else:
-                    self.lbl_bt_text.setText(dev_name[:12])
-                    tip = f"{dev_name} (Đã kết nối)"
-
+                self.lbl_bt_text.setText(dev_name[:10])
+                tip = dev_name
             if state.case_battery is not None:
-                tip += f"\n- Hộp sạc: {state.case_battery}%"
-            self.bt_pill.setToolTip(tip)
+                tip += f" | Case {state.case_battery}%"
         else:
             if state.overall_battery is not None:
                 self.lbl_bt_text.setText(f"{state.overall_battery}%")
-                self.bt_pill.setToolTip(
-                    f"{dev_name}\n"
-                    f"Pin tai nghe: {state.overall_battery}%\n"
-                    f"(Kết nối Bluetooth chuẩn - thiết bị chỉ báo pin tổng)"
-                )
+                tip = f"{dev_name}: {state.overall_battery}%"
             else:
-                short_name = dev_name if len(dev_name) <= 14 else dev_name[:13] + "..."
-                self.lbl_bt_text.setText(short_name)
-                self.bt_pill.setToolTip(f"{dev_name} (Đã kết nối - không báo phần trăm pin)")
+                self.lbl_bt_text.setText(dev_name[:10])
+                tip = dev_name
 
-        if not self.is_compact:
-            cur_tip = self.bt_pill.toolTip() or ""
-            hint = tr(self._lang(), "audio_out_click_tip")
-            if hint not in cur_tip:
-                self.bt_pill.setToolTip(f"{cur_tip}\n{hint}" if cur_tip else hint)
-            self._update_bt_pill_output_icon(self.volume_manager.get_device_name())
-            self.bt_pill.setVisible(True)
+        self._bt_tooltip_summary = tip
+        self.lbl_bt_text.setVisible(True)
+        self._refresh_audio_chip_tooltip(self.volume_manager.get_device_name())
+        self.update_volume_icon(self._cur_vol_pct, self._cur_vol_muted, self.volume_manager.get_device_name())
 
     def toggle_compact(self):
-        if self.display_mode != 2:
+        """Legacy helper mapped cleanly to Pill/Dock mode."""
+        self.set_dock_mode("top" if self._dock_mode == "off" else "off", save=True)
+
+    # ---------------------------------------------------------
+    # Phase 3 UX: Hover-Reveal, Overflow Menu, Pill/Dock, Presets,
+    # Real DWM Acrylic Blur & Auto-Hide on Other Fullscreen Apps
+    # ---------------------------------------------------------
+    def _update_seek_buttons_visibility(self):
+        if not hasattr(self, "btn_seek_back") or not hasattr(self, "btn_seek_fwd"):
             return
-        self.is_compact = not self.is_compact
-        if self.is_compact:
-            self.lbl_version.setVisible(False)
-            self.bt_pill.setVisible(False)
-            self.btn_zoom_out.setVisible(False)
-            self.btn_zoom_in.setVisible(False)
-            self.btn_translate.setVisible(False)
-            self.btn_playlist.setVisible(False)
-            self.btn_search.setVisible(False)
-            self.btn_settings.setVisible(False)
-            self.btn_seek_back.setVisible(False)
-            self.btn_prev.setVisible(False)
-            self.btn_play.setVisible(False)
-            self.btn_next.setVisible(False)
-            self.btn_seek_fwd.setVisible(False)
-            self.btn_next_track.setVisible(False)
-            self.vol_widget.setVisible(False)
-            self.btn_compact.set_kind("maximize")
+        show_seek = (self._dock_mode == "off") and (not self.is_compact) and (self._is_hovered or self.display_mode == 1)
+        self.btn_seek_back.setVisible(show_seek)
+        self.btn_seek_fwd.setVisible(show_seek)
+
+    def _on_controls_fade_finished(self):
+        if not self._controls_visible and self._dock_mode == "off":
+            if hasattr(self, "top_bar_widget"):
+                self.top_bar_widget.setVisible(False)
+            if hasattr(self, "bottom_bar_widget"):
+                self.bottom_bar_widget.setVisible(False)
+
+    def set_controls_visible(self, visible: bool, animate: bool = True):
+        """Fades top toolbar and bottom controls cleanly without shifting lyric lines vertically."""
+        if not hasattr(self, "top_bar_widget") or not hasattr(self, "bottom_bar_widget"):
+            return
+
+        if self._dock_mode != "off":
+            self._controls_visible = False
+            self._top_fade_anim.stop()
+            self._bot_fade_anim.stop()
+            self.top_bar_widget.setVisible(False)
+            self.bottom_bar_widget.setVisible(False)
+            self._position_karaoke_video_btn()
+            return
+
+        if bool(self.settings.get("always_show_controls", False)):
+            visible = True
+
+        self._controls_visible = bool(visible)
+        self._top_fade_anim.stop()
+        self._bot_fade_anim.stop()
+        try:
+            self._top_fade_anim.finished.disconnect(self._on_controls_fade_finished)
+        except Exception:
+            pass
+
+        if self._controls_visible:
+            self.top_bar_widget.setVisible(True)
+            self.bottom_bar_widget.setVisible(True)
+            if animate:
+                self._top_fade_anim.setDuration(160)
+                self._top_fade_anim.setStartValue(self._top_opacity.opacity())
+                self._top_fade_anim.setEndValue(1.0)
+                self._bot_fade_anim.setDuration(160)
+                self._bot_fade_anim.setStartValue(self._bot_opacity.opacity())
+                self._bot_fade_anim.setEndValue(1.0)
+                self._top_fade_anim.start()
+                self._bot_fade_anim.start()
+            else:
+                self._top_opacity.setOpacity(1.0)
+                self._bot_opacity.setOpacity(1.0)
+        else:
+            if animate and self.isVisible():
+                self._top_fade_anim.setDuration(220)
+                self._top_fade_anim.setStartValue(self._top_opacity.opacity())
+                self._top_fade_anim.setEndValue(0.0)
+                self._bot_fade_anim.setDuration(220)
+                self._bot_fade_anim.setStartValue(self._bot_opacity.opacity())
+                self._bot_fade_anim.setEndValue(0.0)
+                self._top_fade_anim.finished.connect(self._on_controls_fade_finished)
+                self._top_fade_anim.start()
+                self._bot_fade_anim.start()
+            else:
+                self._top_opacity.setOpacity(0.0)
+                self._bot_opacity.setOpacity(0.0)
+                self.top_bar_widget.setVisible(False)
+                self.bottom_bar_widget.setVisible(False)
+
+        self._update_seek_buttons_visibility()
+        self._position_karaoke_video_btn()
+
+    def _bump_hover_timer(self, delay_ms: int = 2000):
+        if bool(self.settings.get("always_show_controls", False)):
+            self._hover_hide_timer.stop()
+            return
+        if self._more_menu_open or (self._audio_popup is not None and self._audio_popup.isVisible()):
+            self._hover_hide_timer.stop()
+            return
+        self._hover_hide_timer.start(max(400, int(delay_ms)))
+
+    def _on_hover_idle_timeout(self):
+        if bool(self.settings.get("always_show_controls", False)):
+            return
+        if self._more_menu_open or (self._audio_popup is not None and self._audio_popup.isVisible()):
+            return
+        self._is_hovered = False
+        self.set_controls_visible(False, animate=True)
+
+    def _open_more_menu(self, global_pos: Optional[QPoint] = None):
+        """Opens the overflow '...' menu hosting Translate, Zoom, Search, Wrong Lyrics, Playlist, Dock, Presets, Fullscreen, Tray & Exit."""
+        lang = self._lang()
+        accent = self.adaptive_palette.get("accent_hex", "#38bdf8") if isinstance(self.adaptive_palette, dict) else "#38bdf8"
+        menu = QMenu(self)
+        menu_qss = f"""
+            QMenu {{
+                background-color: #111827;
+                color: #f1f5f9;
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                border-radius: 8px;
+                padding: 5px;
+                font-family: 'Segoe UI', 'Yu Gothic UI', 'Malgun Gothic', 'Microsoft YaHei UI', sans-serif;
+                font-size: 12px;
+            }}
+            QMenu::item {{
+                padding: 6px 20px 6px 12px;
+                border-radius: 5px;
+            }}
+            QMenu::item:selected {{
+                background-color: {accent};
+                color: #09090b;
+                font-weight: bold;
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background: rgba(255, 255, 255, 0.12);
+                margin: 4px 8px;
+            }}
+        """
+        menu.setStyleSheet(menu_qss)
+
+        act_trans = menu.addAction(IconFactory.create_icon("language", accent, 14), tr(lang, "menu_translate"))
+        act_trans.setCheckable(True)
+        act_trans.setChecked(bool(self.settings.get("enable_translation", True)))
+        act_trans.triggered.connect(self.toggle_translation)
+
+        act_zin = menu.addAction(IconFactory.create_icon("zoom_in", "#e2e8f0", 14), tr(lang, "menu_zoom_in"))
+        act_zin.triggered.connect(lambda: self.zoom_lyrics(2))
+
+        act_zout = menu.addAction(IconFactory.create_icon("zoom_out", "#e2e8f0", 14), tr(lang, "menu_zoom_out"))
+        act_zout.triggered.connect(lambda: self.zoom_lyrics(-2))
+
+        menu.addSeparator()
+
+        act_search = menu.addAction(IconFactory.create_icon("search", "#e2e8f0", 14), tr(lang, "menu_search"))
+        act_search.triggered.connect(self.request_search.emit)
+
+        act_wrong = menu.addAction(IconFactory.create_icon("sliders", "#fbbf24", 14), tr(lang, "menu_wrong_lyrics"))
+        act_wrong.triggered.connect(self.open_wrong_lyrics_picker)
+
+        act_pl = menu.addAction(IconFactory.create_icon("playlist", "#e2e8f0", 14), tr(lang, "menu_playlist"))
+        act_pl.triggered.connect(self.request_playlist.emit)
+
+        menu.addSeparator()
+
+        # Pill / Dock Submenu
+        dock_sub = menu.addMenu(IconFactory.create_icon("dock", "#cbd5e1", 14), tr(lang, "menu_dock"))
+        dock_sub.setStyleSheet(menu_qss)
+        for d_key, i18n_k in (("off", "dock_off"), ("top", "dock_top"), ("bottom", "dock_bottom")):
+            act_d = dock_sub.addAction(tr(lang, i18n_k))
+            act_d.setCheckable(True)
+            act_d.setChecked(self._dock_mode == d_key)
+            act_d.triggered.connect(lambda checked=False, dm=d_key: self.set_dock_mode(dm, save=True))
+
+        # UI Presets Submenu
+        preset_sub = menu.addMenu(IconFactory.create_icon("palette", "#cbd5e1", 14), tr(lang, "menu_presets"))
+        preset_sub.setStyleSheet(menu_qss)
+        cur_preset = str(self.settings.get("ui_preset", "standard") or "standard").lower()
+        for p_key, i18n_k in (("minimal", "preset_minimal"), ("standard", "preset_standard"), ("full", "preset_full")):
+            act_p = preset_sub.addAction(tr(lang, i18n_k))
+            act_p.setCheckable(True)
+            act_p.setChecked(cur_preset == p_key)
+            act_p.triggered.connect(lambda checked=False, pn=p_key: self.apply_preset(pn))
+
+        if self.display_mode in (1, 3) and self._dock_mode == "off":
+            act_fs = menu.addAction(IconFactory.create_icon("eye", "#e2e8f0", 14), tr(lang, "menu_fullscreen"))
+            act_fs.setCheckable(True)
+            act_fs.setChecked(self.is_fullscreen)
+            act_fs.triggered.connect(lambda: self.toggle_fullscreen())
+
+        menu.addSeparator()
+
+        act_tray = menu.addAction(IconFactory.create_icon("tray", "#cbd5e1", 14), tr(lang, "menu_to_tray"))
+        act_tray.triggered.connect(self.hide)
+
+        act_exit = menu.addAction(IconFactory.create_icon("close", "#f43f5e", 14), tr(lang, "menu_exit"))
+        act_exit.triggered.connect(self.request_exit.emit)
+
+        if global_pos is None:
+            global_pos = self.btn_more.mapToGlobal(QPoint(0, self.btn_more.height() + 4))
+
+        self._more_menu_open = True
+        self._hover_hide_timer.stop()
+        try:
+            menu.exec(global_pos)
+        finally:
+            self._more_menu_open = False
+            self._bump_hover_timer()
+
+    def set_dock_mode(self, mode: str, save: bool = True):
+        """Switches between normal overlay ('off') and single-line ~48px Pill/Dock ('top' | 'bottom')."""
+        norm = str(mode or "off").strip().lower()
+        if norm not in ("off", "top", "bottom"):
+            norm = "off"
+
+        if norm != "off":
+            if self.is_fullscreen:
+                self.toggle_fullscreen(force_exit=True)
+            if self._dock_mode == "off" and self._pre_dock_geom is None:
+                self._pre_dock_geom = QRect(self.geometry())
+            self._dock_mode = norm
+            self.settings["dock_mode"] = norm
+
+            self.outer_layout.setContentsMargins(4, 2, 4, 2)
+            self._container_layout.setContentsMargins(16, 2, 16, 2)
+            self._container_layout.setSpacing(1)
+            self.container.set_corner_radius(20.0)
+
+            self.top_bar_widget.setVisible(False)
+            self.bottom_bar_widget.setVisible(False)
+            self.btn_karaoke_video.setVisible(False)
+            self.lbl_song_info.setVisible(False)
+            self.btn_playlist_pill.setVisible(False)
+            self.lbl_prev2.setVisible(False)
+            self.lbl_prev.setVisible(False)
             self.lbl_active_romaji.setVisible(False)
             self.lbl_active_trans.setVisible(False)
+            self.lbl_next.setVisible(False)
+            self.lbl_next2.setVisible(False)
+            self.split_stage.set_video_visible(False, animate=False)
+            self.video_display.stop_video(clear_artwork=False)
             self._apply_lyrics_top_margin()
-            self._update_song_title_position(animate=False)
-            self.resize(self.width(), 90)
+
+            self.lbl_active.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if hasattr(self, "karaoke_widget"):
+                self.karaoke_widget.set_align_progress(1.0)
+
+            screen = self.screen() or QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 720)
+            pill_h = 48
+            pill_w = min(860, max(460, int(avail.width() * 0.56)))
+            px = avail.x() + (avail.width() - pill_w) // 2
+            py = (avail.top() + 6) if norm == "top" else (avail.bottom() - pill_h - 6)
+
+            self._suppress_resize_save = True
+            try:
+                self.setMinimumSize(320, 44)
+                self.setGeometry(px, py, pill_w, pill_h)
+            finally:
+                self._suppress_resize_save = False
+
+            self._apply_win_acrylic()
+            self._update_render_timer_state()
+            self._fit_active_lyric_fonts()
+            self.update()
         else:
-            self.lbl_version.setVisible(True)
-            if self.current_bt_state and self.current_bt_state.connected:
-                self.bt_pill.setVisible(True)
-            self.btn_zoom_out.setVisible(True)
-            self.btn_zoom_in.setVisible(True)
-            self.btn_translate.setVisible(True)
-            self.btn_playlist.setVisible(True)
-            self.btn_search.setVisible(True)
-            self.btn_settings.setVisible(True)
-            self.btn_seek_back.setVisible(True)
-            self.btn_prev.setVisible(True)
-            self.btn_play.setVisible(True)
-            self.btn_next.setVisible(True)
-            self.btn_seek_fwd.setVisible(True)
-            self.btn_next_track.setVisible(True)
-            self.vol_widget.setVisible(True)
-            self.btn_compact.set_kind("restore")
-            self._apply_lyrics_top_margin()
-            self._update_active_translation_label(self._effective_display_index())
-            self.resize(self.width(), max(180, int(self.settings.get("win_h", 220))))
-            QTimer.singleShot(0, lambda: self._update_song_title_position(animate=False))
+            was_docked = (self._dock_mode != "off")
+            self._dock_mode = "off"
+            self.settings["dock_mode"] = "off"
+
+            self.outer_layout.setContentsMargins(10, 10, 10, 10)
+            self._container_layout.setContentsMargins(14, 8, 14, 4)
+            self._container_layout.setSpacing(4)
+            self.container.set_corner_radius(14.0)
+
+            restore_geom = self._pre_dock_geom
+            self._pre_dock_geom = None
+
+            self._apply_mode_layout(resize_window=(was_docked and restore_geom is None))
+            if restore_geom is not None and restore_geom.isValid() and restore_geom.height() >= 80:
+                self._suppress_resize_save = True
+                try:
+                    self.setGeometry(restore_geom)
+                finally:
+                    self._suppress_resize_save = False
+
+            self.apply_settings(self.settings)
+            self._update_render_timer_state()
+            self.set_controls_visible(
+                bool(self.settings.get("always_show_controls", False)) or self._is_hovered,
+                animate=False,
+            )
+
+        if save:
+            self.settings_autosave.emit(self.settings)
+
+    def apply_preset(self, preset_name: str):
+        """Applies Minimal / Standard / Full UI preset cleanly and persists settings."""
+        updated = apply_ui_preset(self.settings, preset_name)
+        self.settings.update(updated)
+        if self._dock_mode != "off" and updated.get("dock_mode", "off") == "off":
+            self.set_dock_mode("off", save=False)
+        self.apply_settings(self.settings)
+        self.set_controls_visible(
+            bool(self.settings.get("always_show_controls", False)) or self._is_hovered,
+            animate=False,
+        )
+        self.settings_autosave.emit(self.settings)
+
+    def _apply_win_acrylic(self) -> bool:
+        """Applies real Windows DWM Acrylic blur + configurable dark scrim (50-65%)."""
+        scrim_alpha = max(0.50, min(0.65, float(self.settings.get("acrylic_tint_alpha", 0.58) or 0.58)))
+        scrim_rgb = (
+            tuple(self.adaptive_palette.get("scrim_rgb", (15, 23, 42)))
+            if isinstance(self.adaptive_palette, dict)
+            else (15, 23, 42)
+        )
+        acrylic_wanted = bool(self.settings.get("acrylic_enabled", True)) and not self.is_fullscreen
+        app_inst = QApplication.instance()
+        if sys.platform != "win32" or (app_inst is not None and app_inst.platformName().lower() == "offscreen"):
+            self._acrylic_active = False
+            self.container.set_acrylic_style(scrim_rgb=scrim_rgb, scrim_alpha=scrim_alpha, acrylic_active=False)
+            return False
+        ok = False
+        try:
+            hwnd = int(self.winId())
+            if hwnd:
+                ok = apply_acrylic_blur(
+                    hwnd,
+                    enabled=acrylic_wanted,
+                    tint_rgb=scrim_rgb,
+                    tint_alpha=scrim_alpha,
+                    rounded=not self.is_fullscreen,
+                )
+        except Exception:
+            ok = False
+        self._acrylic_active = bool(ok and acrylic_wanted)
+        self.container.set_acrylic_style(
+            scrim_rgb=scrim_rgb,
+            scrim_alpha=scrim_alpha,
+            acrylic_active=self._acrylic_active,
+        )
+        return self._acrylic_active
+
+    def _check_other_app_fullscreen(self):
+        """Auto-hides overlay whenever another application runs fullscreen, and restores when it exits."""
+        if not bool(self.settings.get("auto_hide_fullscreen", True)):
+            if self._hidden_by_fullscreen:
+                self._hidden_by_fullscreen = False
+                self.show()
+            return
+        app_inst = QApplication.instance()
+        if app_inst is not None and app_inst.platformName().lower() == "offscreen":
+            return
+        if self.is_fullscreen:
+            return
+        try:
+            other_fs = is_other_app_fullscreen(int(self.winId()))
+        except Exception:
+            other_fs = False
+        if other_fs and self.isVisible() and not self._hidden_by_fullscreen:
+            self._hidden_by_fullscreen = True
+            self.hide()
+        elif (not other_fs) and self._hidden_by_fullscreen:
+            self._hidden_by_fullscreen = False
+            self.show()
+
+    def enterEvent(self, event):
+        self._is_hovered = True
+        if self._dock_mode == "off":
+            self.set_controls_visible(True, animate=True)
+            self._bump_hover_timer(2000)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._is_hovered = False
+        self._update_seek_buttons_visibility()
+        if self._dock_mode == "off" and not bool(self.settings.get("always_show_controls", False)):
+            self._bump_hover_timer(1500)
+        super().leaveEvent(event)
+
+    def contextMenuEvent(self, event):
+        self._open_more_menu(event.globalPos())
+        event.accept()
 
     # ---------------------------------------------------------
     # Smooth Zero-Snap-Back Windows DWM Drag & Resize System
@@ -3438,11 +4765,8 @@ class LyricOverlayWindow(QWidget):
         self._in_size_move = False
         if hasattr(self, "video_display") and self.video_display:
             self.video_display.set_repaint_suspended(False)
-        if hasattr(self, "sync_timer") and self.sync_timer:
-            self.sync_timer.start(25 if self.display_mode == 3 else 33)
-        if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
-            self.vol_sync_timer.start(450)
-        if not self.is_fullscreen:
+        self._update_render_timer_state()
+        if not self.is_fullscreen and self._dock_mode == "off":
             self.settings["win_x"] = self.x()
             self.settings["win_y"] = self.y()
             if self.display_mode == 1:
@@ -3493,7 +4817,13 @@ class LyricOverlayWindow(QWidget):
         return None
 
     def mouseMoveEvent(self, event):
-        if self.is_locked or self.is_fullscreen:
+        if self._dock_mode == "off" and not self.is_locked:
+            self._is_hovered = True
+            if not self._controls_visible:
+                self.set_controls_visible(True, animate=True)
+            self._bump_hover_timer(2000)
+
+        if self.is_locked or self.is_fullscreen or self._dock_mode != "off":
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
 
@@ -3562,7 +4892,13 @@ class LyricOverlayWindow(QWidget):
         return mapping.get(edge)
 
     def mousePressEvent(self, event):
-        if self.is_locked or self.is_fullscreen:
+        if self._dock_mode == "off" and not self.is_locked:
+            self._is_hovered = True
+            if not self._controls_visible:
+                self.set_controls_visible(True, animate=True)
+            self._bump_hover_timer(2000)
+
+        if self.is_locked or self.is_fullscreen or self._dock_mode != "off":
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
@@ -3596,11 +4932,78 @@ class LyricOverlayWindow(QWidget):
                 self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 
+    def _get_current_monitor_info(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            return "PRIMARY|0,0|1920x1080", (0, 0, 1920, 1080)
+        sg = screen.geometry()
+        ag = screen.availableGeometry()
+        mon_key = make_monitor_key(screen.name(), (sg.x(), sg.y(), sg.width(), sg.height()))
+        bounds = (ag.x(), ag.y(), ag.width(), ag.height())
+        return mon_key, bounds
+
+    def _save_current_monitor_geometry(self):
+        if self.is_fullscreen or self._dock_mode != "off" or self.is_compact or getattr(self, "_suppress_resize_save", False):
+            return
+        mon_key, _ = self._get_current_monitor_info()
+        self.settings["monitor_geometries"] = save_monitor_geometry(
+            self.settings.get("monitor_geometries"),
+            mon_key,
+            self.display_mode,
+            (self.x(), self.y(), self.width(), self.height()),
+        )
+
+    def _restore_monitor_geometry(self, mode: Optional[int] = None) -> bool:
+        target_mode = int(mode if mode is not None else self.display_mode)
+        mon_key, bounds = self._get_current_monitor_info()
+        min_w, min_h = (620, 300) if target_mode == 1 else ((540, 280) if target_mode == 3 else (280, 68))
+        saved_rect = load_monitor_geometry(
+            self.settings.get("monitor_geometries"),
+            mon_key,
+            target_mode,
+            bounds,
+            min_w=min_w,
+            min_h=min_h,
+        )
+        if saved_rect is not None:
+            rx, ry, rw, rh = saved_rect
+        else:
+            rx, ry, rw, rh = clamp_rect_to_bounds(
+                (self.x(), self.y(), self.width(), self.height()),
+                bounds,
+                min_w=min_w,
+                min_h=min_h,
+            )
+        self._suppress_resize_save = True
+        try:
+            self.setGeometry(rx, ry, rw, rh)
+        finally:
+            self._suppress_resize_save = False
+        return saved_rect is not None
+
+    def _on_screen_changed(self, _screen):
+        """Re-applies per-monitor DPI layout, Acrylic blur & dock edge when dragged onto another monitor."""
+        if self._dock_mode in ("top", "bottom"):
+            self.set_dock_mode(self._dock_mode, save=False)
+        else:
+            self._apply_win_acrylic()
+            self._fit_active_lyric_fonts()
+            QTimer.singleShot(0, lambda: self._update_song_title_position(animate=False))
+
     def moveEvent(self, event):
         super().moveEvent(event)
-        if not self.is_fullscreen and not getattr(self, "_in_size_move", False):
+        if not self.is_fullscreen and self._dock_mode == "off" and not getattr(self, "_in_size_move", False):
             self.settings["win_x"] = self.x()
             self.settings["win_y"] = self.y()
+            self._save_current_monitor_geometry()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # Drop timers & video decoding to zero while hidden/minimized to tray or hidden behind fullscreen app
+        self._update_render_timer_state()
+        if hasattr(self, "video_display") and self.video_display:
+            self.video_display.stop_video(clear_artwork=False)
+        self.visibility_changed.emit(False)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -3609,13 +5012,30 @@ class LyricOverlayWindow(QWidget):
             if app_inst is not None:
                 self._native_move_filter = _WinMoveResizeEventFilter(self)
                 app_inst.installNativeEventFilter(self._native_move_filter)
+        if not self._screen_signal_connected:
+            wh = self.windowHandle()
+            if wh is not None:
+                try:
+                    wh.screenChanged.connect(self._on_screen_changed)
+                    self._screen_signal_connected = True
+                except Exception:
+                    pass
+        self._register_global_hotkeys()
+        self._apply_win_acrylic()
+        self._update_render_timer_state()
+        self.visibility_changed.emit(True)
+        if self._dock_mode == "off" and (self.display_mode == 1 or (self.display_mode == 3 and self.karaoke_show_video)):
+            QTimer.singleShot(50, self._trigger_track_media_load)
+        QTimer.singleShot(0, self.sync_system_volume)
         QTimer.singleShot(0, self._fit_active_lyric_fonts)
         QTimer.singleShot(0, self._position_karaoke_video_btn)
         QTimer.singleShot(0, lambda: self._update_song_title_position(animate=False))
+        QTimer.singleShot(0, self._position_offset_toast)
+        QTimer.singleShot(0, self._position_debug_hud)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if not self.is_fullscreen and not getattr(self, "_suppress_resize_save", False):
+        if not self.is_fullscreen and self._dock_mode == "off" and not getattr(self, "_suppress_resize_save", False):
             if self.display_mode == 1:
                 self.settings["mode1_w"] = self.width()
                 self.settings["mode1_h"] = self.height()
@@ -3625,8 +5045,11 @@ class LyricOverlayWindow(QWidget):
             elif not self.is_compact:
                 self.settings["win_w"] = self.width()
                 self.settings["win_h"] = self.height()
+            self._save_current_monitor_geometry()
         self._position_karaoke_video_btn()
         self._update_bottom_bar_labels()
+        self._position_offset_toast()
+        self._position_debug_hud()
         if hasattr(self, "lbl_song_info") and not getattr(self.lbl_song_info, "_animating", False):
             self._update_song_title_position(animate=False)
         if hasattr(self, "lbl_active_trans") and hasattr(self, "lbl_active_romaji"):
@@ -3641,7 +5064,7 @@ class LyricOverlayWindow(QWidget):
         if getattr(self, "_in_size_move", False):
             self._end_move_resize_lock()
 
-        if self.is_fullscreen:
+        if self.is_fullscreen or self._dock_mode != "off":
             return
 
         self.settings["win_x"] = self.x()

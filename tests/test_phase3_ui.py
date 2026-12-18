@@ -164,15 +164,18 @@ class TestPhase3WidgetsAndOverlay(unittest.TestCase):
         win.show()
         self.app.processEvents()
         try:
-            # Default: lyrics-only (controls hidden), retaining vertical space so lyrics never jump
+            # Default: top bar hover-reveal (hidden initially), while bottom playback & audio controls ALWAYS stay visible unless Pill mode is on
             self.assertFalse(win._controls_visible)
             self.assertFalse(win.top_bar_widget.isVisible())
-            self.assertFalse(win.bottom_bar_widget.isVisible())
+            self.assertTrue(win.bottom_bar_widget.isVisible())
+            self.assertTrue(win.btn_seek_back.isVisible())
+            self.assertTrue(win.btn_seek_fwd.isVisible())
+            self.assertTrue(win.audio_chip.isVisible())
             self.assertTrue(win.top_bar_widget.sizePolicy().retainSizeWhenHidden())
             self.assertTrue(win.bottom_bar_widget.sizePolicy().retainSizeWhenHidden())
             self.assertFalse(win.btn_wrong_lyrics.isVisible())
 
-            # Hover reveals controls
+            # Hover reveals top bar too
             win._is_hovered = True
             win.set_controls_visible(True, animate=False)
             self.app.processEvents()
@@ -191,15 +194,27 @@ class TestPhase3WidgetsAndOverlay(unittest.TestCase):
             self.assertEqual(len(exec_args), 1)
             self.assertIsInstance(exec_args[0], QPoint)
 
-            # Idle timeout hides controls again
+            # Idle timeout hides top bar ONLY; bottom playback/audio buttons remain visible
             win._on_hover_idle_timeout()
             win.set_controls_visible(False, animate=False)
             self.app.processEvents()
             self.assertFalse(win._controls_visible)
             self.assertFalse(win.top_bar_widget.isVisible())
-            self.assertFalse(win.bottom_bar_widget.isVisible())
+            self.assertTrue(win.bottom_bar_widget.isVisible())
+            self.assertTrue(win.btn_seek_back.isVisible())
+            self.assertTrue(win.btn_seek_fwd.isVisible())
 
-            # Always show controls option keeps bars visible
+            # Enabling Pill/Dock mode hides bottom bar; disabling Pill restores it immediately
+            win.set_dock_mode("top", save=False)
+            self.app.processEvents()
+            self.assertFalse(win.bottom_bar_widget.isVisible())
+            win.set_dock_mode("off", save=False)
+            self.app.processEvents()
+            self.assertTrue(win.bottom_bar_widget.isVisible())
+            self.assertTrue(win.btn_seek_back.isVisible())
+            self.assertTrue(win.btn_seek_fwd.isVisible())
+
+            # Always show controls option keeps top bar visible too
             win.settings["always_show_controls"] = True
             win.apply_settings(win.settings)
             self.app.processEvents()
@@ -211,28 +226,31 @@ class TestPhase3WidgetsAndOverlay(unittest.TestCase):
             win.close()
 
     def test_segmented_mode_switcher_and_video_seek_buttons(self):
-        win = LyricOverlayWindow(self._make_settings(display_mode=2, always_show_controls=True), _DummyListener(), _DummyProvider())
+        win = LyricOverlayWindow(self._make_settings(display_mode=2, always_show_controls=False), _DummyListener(), _DummyProvider())
         win.show()
         self.app.processEvents()
         try:
-            # Mode 2 not hovered -> -10s/+10s hidden
+            # Mode 2 even when not hovered -> -10s/+10s and bottom controls stay visible (hidden only in Pill mode)
             win._is_hovered = False
             win._update_seek_buttons_visibility()
-            self.assertFalse(win.btn_seek_back.isVisible())
-            self.assertFalse(win.btn_seek_fwd.isVisible())
+            self.assertTrue(win.bottom_bar_widget.isVisible())
+            self.assertTrue(win.btn_seek_back.isVisible())
+            self.assertTrue(win.btn_seek_fwd.isVisible())
 
-            # Switch via SegmentedModeSwitch to Video (mode 1) -> -10s/+10s visible even without hover
+            # Switch via SegmentedModeSwitch to Video (mode 1) -> -10s/+10s visible
             win.seg_mode.mode_selected.emit(1)
             self.app.processEvents()
             self.assertEqual(win.display_mode, 1)
             self.assertTrue(win.btn_seek_back.isVisible())
             self.assertTrue(win.btn_seek_fwd.isVisible())
 
-            # Switch to Karaoke (mode 3)
+            # Switch to Karaoke (mode 3) -> -10s/+10s still visible
             win.seg_mode.mode_selected.emit(3)
             self.app.processEvents()
             self.assertEqual(win.display_mode, 3)
             self.assertTrue(win.karaoke_widget.isVisible())
+            self.assertTrue(win.btn_seek_back.isVisible())
+            self.assertTrue(win.btn_seek_fwd.isVisible())
         finally:
             win.close()
 

@@ -4646,7 +4646,8 @@ class LyricOverlayWindow(QWidget):
     def _update_seek_buttons_visibility(self):
         if not hasattr(self, "btn_seek_back") or not hasattr(self, "btn_seek_fwd"):
             return
-        show_seek = (self._dock_mode == "off") and (not self.is_compact) and (self._is_hovered or self.display_mode == 1)
+        # Always show -10s / +10s playback controls unless Pill/Dock mode is active
+        show_seek = (self._dock_mode == "off") and (not self.is_compact)
         self.btn_seek_back.setVisible(show_seek)
         self.btn_seek_fwd.setVisible(show_seek)
 
@@ -4654,11 +4655,9 @@ class LyricOverlayWindow(QWidget):
         if not self._controls_visible and self._dock_mode == "off":
             if hasattr(self, "top_bar_widget"):
                 self.top_bar_widget.setVisible(False)
-            if hasattr(self, "bottom_bar_widget"):
-                self.bottom_bar_widget.setVisible(False)
 
     def set_controls_visible(self, visible: bool, animate: bool = True):
-        """Fades top toolbar and bottom controls cleanly without shifting lyric lines vertically."""
+        """Fades top toolbar on hover while keeping bottom playback & audio controls always visible (hidden only in Pill/Dock mode)."""
         if not hasattr(self, "top_bar_widget") or not hasattr(self, "bottom_bar_widget"):
             return
 
@@ -4672,12 +4671,16 @@ class LyricOverlayWindow(QWidget):
             self._position_karaoke_video_btn()
             return
 
+        # Bottom media/audio controls stay always visible whenever Pill/Dock mode is OFF
+        self._bot_fade_anim.stop()
+        self._bot_opacity.setOpacity(1.0)
+        self.bottom_bar_widget.setVisible(True)
+
         if bool(self.settings.get("always_show_controls", False)):
             visible = True
 
         self._controls_visible = bool(visible)
         self._top_fade_anim.stop()
-        self._bot_fade_anim.stop()
         try:
             self._top_fade_anim.finished.disconnect(self._on_controls_fade_finished)
         except Exception:
@@ -4685,35 +4688,23 @@ class LyricOverlayWindow(QWidget):
 
         if self._controls_visible:
             self.top_bar_widget.setVisible(True)
-            self.bottom_bar_widget.setVisible(True)
             if animate:
                 self._top_fade_anim.setDuration(160)
                 self._top_fade_anim.setStartValue(self._top_opacity.opacity())
                 self._top_fade_anim.setEndValue(1.0)
-                self._bot_fade_anim.setDuration(160)
-                self._bot_fade_anim.setStartValue(self._bot_opacity.opacity())
-                self._bot_fade_anim.setEndValue(1.0)
                 self._top_fade_anim.start()
-                self._bot_fade_anim.start()
             else:
                 self._top_opacity.setOpacity(1.0)
-                self._bot_opacity.setOpacity(1.0)
         else:
             if animate and self.isVisible():
                 self._top_fade_anim.setDuration(220)
                 self._top_fade_anim.setStartValue(self._top_opacity.opacity())
                 self._top_fade_anim.setEndValue(0.0)
-                self._bot_fade_anim.setDuration(220)
-                self._bot_fade_anim.setStartValue(self._bot_opacity.opacity())
-                self._bot_fade_anim.setEndValue(0.0)
                 self._top_fade_anim.finished.connect(self._on_controls_fade_finished)
                 self._top_fade_anim.start()
-                self._bot_fade_anim.start()
             else:
                 self._top_opacity.setOpacity(0.0)
-                self._bot_opacity.setOpacity(0.0)
                 self.top_bar_widget.setVisible(False)
-                self.bottom_bar_widget.setVisible(False)
 
         self._update_seek_buttons_visibility()
         self._position_karaoke_video_btn()

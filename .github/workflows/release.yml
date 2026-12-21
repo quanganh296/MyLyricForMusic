@@ -1,4 +1,4 @@
-name: Build & Publish LyricNow Windows Release
+name: Build & Publish LyricOverlay Windows Release (Rust + Tauri v2)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.0.0-Rust or v1.0.1)"
         required: true
-        default: "v1.0.0"
+        default: "v1.0.0-Rust"
 
 permissions:
   contents: write
@@ -24,15 +24,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
 
       - name: Determine release tag
         id: meta
@@ -45,53 +43,46 @@ jobs:
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
 
-      - name: Sync app version & Windows PE metadata with release tag
+      - name: Sync app version with release tag
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           if ($tag) {
-            Set-Content -Path "modules/version.py" -Value "APP_VERSION = `"$tag`"" -Encoding UTF8
-            $nums = ($tag -replace '^v', '') -split '\.'
-            $v1 = if ($nums.Count -ge 1) { [int]$nums[0] } else { 1 }
-            $v2 = if ($nums.Count -ge 2) { [int]$nums[1] } else { 0 }
-            $v3 = if ($nums.Count -ge 3) { [int]$nums[2] } else { 0 }
-            $verTuple = "($v1, $v2, $v3, 0)"
-            $verDot = "$v1.$v2.$v3.0"
-            if (Test-Path "version_info.txt") {
-              $vi = Get-Content "version_info.txt" -Raw -Encoding UTF8
-              $vi = $vi -replace 'filevers=\([^\)]+\)', "filevers=$verTuple"
-              $vi = $vi -replace 'prodvers=\([^\)]+\)', "prodvers=$verTuple"
-              $vi = $vi -replace "StringStruct\('FileVersion', '[^']+'\)", "StringStruct('FileVersion', '$verDot')"
-              $vi = $vi -replace "StringStruct\('ProductVersion', '[^']+'\)", "StringStruct('ProductVersion', '$verDot')"
-              Set-Content -Path "version_info.txt" -Value $vi -Encoding UTF8
-            }
-            if (Test-Path "LyricNow.manifest") {
-              $mf = Get-Content "LyricNow.manifest" -Raw -Encoding UTF8
-              # Match ONLY the 4-part assemblyIdentity version="X.Y.Z.0" (never <?xml version="1.0" or manifestVersion="1.0"!)
-              $mf = $mf -creplace '(?<=\s)version="\d+\.\d+\.\d+\.\d+"', "version=`"$verDot`""
-              Set-Content -Path "LyricNow.manifest" -Value $mf -Encoding UTF8
-              [xml]$xmlCheck = Get-Content "LyricNow.manifest" -Raw -Encoding UTF8
-              if ($xmlCheck.assembly.manifestVersion -ne "1.0" -or $xmlCheck.assembly.assemblyIdentity.version -ne $verDot) {
-                Write-Error "Invalid LyricNow.manifest after version sync!"
-                exit 1
-              }
-            }
+            $ver = $tag -replace '^v', ''
+            $cfgRs = Get-Content "src-tauri/src/config.rs" -Raw -Encoding UTF8
+            $cfgRs = $cfgRs -replace 'pub const APP_VERSION: &str = "[^"]+";', "pub const APP_VERSION: &str = `"$tag`";"
+            Set-Content -Path "src-tauri/src/config.rs" -Value $cfgRs -Encoding UTF8
+
+            $cargo = Get-Content "src-tauri/Cargo.toml" -Raw -Encoding UTF8
+            $cargo = $cargo -replace '(?m)^version = "[^"]+"', "version = `"$ver`""
+            Set-Content -Path "src-tauri/Cargo.toml" -Value $cargo -Encoding UTF8
+
+            $tconf = Get-Content "src-tauri/tauri.conf.json" -Raw -Encoding UTF8
+            $tconf = $tconf -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`""
+            Set-Content -Path "src-tauri/tauri.conf.json" -Value $tconf -Encoding UTF8
           }
 
-      - name: Build LyricNow.exe with PyInstaller
-        run: |
-          pyinstaller LyricNow.spec --noconfirm
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test -- --nocapture
 
-      - name: Verify executable & compute SHA-256 checksum
+      - name: Build LyricOverlay.exe (Release)
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Stage executable & compute SHA-256 checksum
         shell: pwsh
         run: |
-          if (!(Test-Path "dist/LyricNow.exe")) {
-            Write-Error "dist/LyricNow.exe was not generated!"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $exe = "src-tauri/target/release/LyricOverlay.exe"
+          if (!(Test-Path $exe)) {
+            Write-Error "$exe was not generated!"
             exit 1
           }
-          Get-Item "dist/LyricNow.exe" | Select-Object Name, Length
-          $hash = (Get-FileHash "dist/LyricNow.exe" -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "dist/SHA256SUMS.txt" -Value "$hash  LyricNow.exe" -Encoding UTF8
+          Copy-Item $exe "dist/LyricOverlay.exe" -Force
+          Get-Item "dist/LyricOverlay.exe" | Select-Object Name, Length
+          $hash = (Get-FileHash "dist/LyricOverlay.exe" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "dist/SHA256SUMS.txt" -Value "$hash  LyricOverlay.exe" -Encoding UTF8
           Get-Content "dist/SHA256SUMS.txt"
 
       - name: Generate release notes for tag
@@ -135,23 +126,24 @@ jobs:
             "",
             "---",
             "",
-            "## Tải về & Sử dụng ngay (Không cần cài Python / Không cần clone code)",
+            "## Tải về & Sử dụng ngay (Bản thuần Rust + Tauri v2, không cần cài Python)",
             "",
-            '1. Tải file **`LyricNow.exe`** ở mục **Assets** bên dưới.',
-            '2. Nhấp đúp mở **`LyricNow.exe`** để sử dụng ngay trên Windows 10 / Windows 11.',
-            '   *(Nếu Windows Defender SmartScreen hiện cảnh báo tệp tải mới từ Internet, chọn **More info** -> **Run anyway**.)*'
+            '1. Tải file **`LyricOverlay.exe`** ở mục **Assets** bên dưới.',
+            '2. Nhấp đúp mở **`LyricOverlay.exe`** trên Windows 10 / Windows 11 (sử dụng WebView2 có sẵn của Windows).',
+            '   *(Tuỳ chọn nâng cao: nhập Groq API Key / AcoustID API Key hoặc đặt `ggml-base.bin` cạnh file chạy để mở khóa dịch ngữ cảnh LLM, nhận diện âm thanh & căn nhịp Whisper ngoại tuyến.)*'
           )
           Set-Content -Path "release_body.md" -Value ($bodyLines -join "`n") -Encoding UTF8
           Get-Content -Path "release_body.md"
 
-      - name: Publish GitHub Release with LyricNow.exe
+      - name: Publish GitHub Release with LyricOverlay.exe
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: "LyricNow ${{ steps.meta.outputs.tag }} (Windows)"
+          name: "LyricOverlay ${{ steps.meta.outputs.tag }} (Windows)"
           body_path: release_body.md
           files: |
-            dist/LyricNow.exe
+            dist/LyricOverlay.exe
             dist/SHA256SUMS.txt
           draft: false
           prerelease: false
+

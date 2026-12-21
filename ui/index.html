@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LyricOverlay</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="vendor/hls.min.js"></script>
+</head>
+<body>
+  <div id="app-shell">
+    <!-- Top Hover-Reveal Toolbar -->
+    <header class="top-bar">
+      <div class="top-left">
+        <div class="segmented" id="mode-segmented">
+          <button class="seg-btn active" data-mode="2" data-i18n="mode_lyric">Lyric</button>
+          <button class="seg-btn" data-mode="3" data-i18n="mode_karaoke">Karaoke</button>
+          <button class="seg-btn" data-mode="1" data-i18n="mode_video">Video</button>
+        </div>
+        <button class="pill-chip-btn hidden" id="btn-wrong-lyrics" data-i18n="wrong_lyrics">Sai lời?</button>
+      </div>
+
+      <div class="drag-spacer" data-tauri-drag-region></div>
+
+      <div class="top-right">
+        <button class="icon-btn" id="btn-zoom-out" title="Font -">
+          <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-zoom-in" title="Font +">
+          <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-settings" title="Settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-lock" title="Ghost / Lock">
+          <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-more" title="Menu">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>
+        </button>
+        <span class="top-divider"></span>
+        <button class="icon-btn" id="btn-win-min" title="Minimize">
+          <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-win-max" title="Maximize / Restore">
+          <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+        </button>
+        <button class="icon-btn danger" id="btn-win-close" title="Close">
+          <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Track Title (Clean Single Line + Clickable Playlist Pill Underneath) -->
+    <div class="track-meta" data-tauri-drag-region>
+      <div class="title-marquee-wrap" data-tauri-drag-region>
+        <span id="track-title" class="title-text" data-tauri-drag-region>LyricOverlay</span>
+      </div>
+      <div class="meta-sub-row">
+        <button id="playlist-pill" class="playlist-pill hidden">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="15" y2="12"/><line x1="4" y1="18" x2="12" y2="18"/>
+          </svg>
+          <span id="playlist-pill-name">Playlist</span>
+        </button>
+        <span id="remix-badge" class="remix-badge hidden"></span>
+      </div>
+    </div>
+
+    <!-- Main Stage (Lyrics + Optional Split Video Player) -->
+    <main class="main-stage">
+      <section class="lyric-stage align-center line-mode-2" id="lyric-stage" data-tauri-drag-region>
+        <div class="lyric-viewport" id="lyric-viewport" data-tauri-drag-region></div>
+        <div class="empty-state" id="empty-state" data-tauri-drag-region>
+          <div class="empty-main" id="empty-main" data-i18n="waiting_media">Đang chờ nhạc phát...</div>
+          <div class="empty-sub" id="empty-sub" data-i18n="waiting_sub">Mở YouTube, Spotify hoặc chọn Playlist để đồng bộ lời</div>
+        </div>
+        <div class="break-indicator hidden" id="break-indicator" data-i18n="break_hold">... (Nhạc đệm) ...</div>
+      </section>
+
+      <aside class="video-pane hidden" id="video-pane">
+        <img id="video-thumb" class="video-thumb-fallback hidden" alt="" />
+        <video id="video-player" playsinline></video>
+      </aside>
+    </main>
+
+    <!-- Hover Mini Controls for Pill / Dock Mode -->
+    <div class="pill-hover-controls" id="pill-hover-controls">
+      <button class="icon-btn" id="pill-zoom-out" title="-"><svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+      <button class="icon-btn" id="pill-zoom-in" title="+"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+      <button class="icon-btn" id="pill-more" title="Menu"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg></button>
+      <button class="icon-btn" id="pill-min" title="Minimize"><svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+      <button class="icon-btn" id="pill-restore" title="Expand"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg></button>
+      <button class="icon-btn danger" id="pill-close" title="Close"><svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button>
+    </div>
+
+    <!-- Bottom Playback & Audio Bar (ALWAYS VISIBLE except in Pill/Dock mode) -->
+    <footer class="bottom-bar" id="bottom-bar">
+      <div class="bottom-left">
+        <span class="time-label" id="time-display">0:00 / 0:00</span>
+      </div>
+
+      <div class="bottom-center">
+        <button class="ctrl-btn" id="btn-rew10" title="-10s">-10s</button>
+        <button class="ctrl-btn" id="btn-prev" title="Previous">
+          <svg viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+        </button>
+        <button class="ctrl-btn primary" id="btn-play-pause" title="Play / Pause">
+          <svg id="icon-play" viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20 7 4" fill="currentColor"/></svg>
+          <svg id="icon-pause" class="hidden" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" fill="currentColor"/><rect x="14" y="4" width="4" height="16" fill="currentColor"/></svg>
+        </button>
+        <button class="ctrl-btn" id="btn-next" title="Next">
+          <svg viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+        </button>
+        <button class="ctrl-btn" id="btn-fwd10" title="+10s">+10s</button>
+        <button class="ctrl-btn" id="btn-next-track" title="Next Track">
+          <svg viewBox="0 0 24 24"><polygon points="3 5 11 12 3 19 3 5"/><polygon points="13 5 21 12 13 19 13 5"/></svg>
+        </button>
+      </div>
+
+      <div class="bottom-right">
+        <button class="audio-chip" id="btn-audio-chip" title="Volume & Output">
+          <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+          <span id="chip-vol">100%</span>
+          <span id="chip-bt" class="bt-tag hidden"></span>
+        </button>
+      </div>
+    </footer>
+
+    <!-- 2px Interactive Bottom Seek Bar -->
+    <div class="seek-bar" id="seek-bar">
+      <div class="seek-fill" id="seek-fill"></div>
+    </div>
+  </div>
+
+  <!-- Overflow Menu Popover ("...") -->
+  <div class="popover-menu hidden" id="overflow-menu">
+    <button class="menu-item" id="m-toggle-trans"><span data-i18n="menu_translation">Bật / tắt dịch lời</span><span class="menu-badge" id="mb-trans">ON</span></button>
+    <button class="menu-item" id="m-toggle-rom"><span data-i18n="menu_romanization">Bật / tắt phiên âm</span><span class="menu-badge" id="mb-rom">ON</span></button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" id="m-wrong-lyrics"><span data-i18n="menu_wrong_lyrics">Sai lời? Chọn ứng viên (Top 5)</span></button>
+    <button class="menu-item" id="m-listen-audio"><span data-i18n="menu_listen_audio">Nghe nhạc nhận diện (AcoustID / Whisper)</span></button>
+    <button class="menu-item" id="m-open-search"><span data-i18n="menu_search">Tìm lời / Mở Video / Dán LRC</span></button>
+    <button class="menu-item" id="m-open-playlist"><span data-i18n="menu_playlist">Danh sách phát YouTube</span></button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" data-preset="minimal"><span data-i18n="menu_preset_minimal">Giao diện: Tối giản (Minimal)</span></button>
+    <button class="menu-item" data-preset="standard"><span data-i18n="menu_preset_standard">Giao diện: Tiêu chuẩn (Standard)</span></button>
+    <button class="menu-item" data-preset="full"><span data-i18n="menu_preset_full">Giao diện: Đầy đủ (Full)</span></button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" data-dock="off"><span data-i18n="menu_dock_off">Thanh Dock: Tắt</span></button>
+    <button class="menu-item" data-dock="top"><span data-i18n="menu_dock_top">Dán mép trên (Pill)</span></button>
+    <button class="menu-item" data-dock="bottom"><span data-i18n="menu_dock_bottom">Dán mép dưới (Pill)</span></button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" id="m-debug-hud"><span data-i18n="menu_debug_hud">Bật Debug Sync (Ctrl+Shift+D)</span></button>
+    <button class="menu-item" id="m-hide-tray"><span data-i18n="menu_hide_tray">Thu xuống khay hệ thống</span></button>
+  </div>
+
+  <!-- Audio Output & Master Volume Popup -->
+  <div class="audio-popup hidden" id="audio-popup">
+    <div class="popup-title" data-i18n="audio_popup_title">Âm thanh & Thiết bị xuất</div>
+    <div class="vol-row">
+      <button class="icon-btn" id="btn-mute-toggle" title="Mute">
+        <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+      </button>
+      <input type="range" id="vol-slider" min="0" max="100" value="100" style="flex:1" />
+      <span id="vol-slider-val" class="time-label">100%</span>
+    </div>
+    <div class="popup-title" style="font-size:11px; color:var(--text-muted)" data-i18n="output_devices">Thiết bị đầu ra</div>
+    <div class="device-list" id="device-list"></div>
+    <div id="bt-section" class="hidden">
+      <div class="popup-title" style="font-size:11px; color:var(--text-muted); margin-bottom:4px" data-i18n="bt_battery">Pin Bluetooth</div>
+      <div id="bt-list" class="device-list"></div>
+    </div>
+  </div>
+
+  <!-- Debug Sync HUD (Ctrl+Shift+D) -->
+  <div class="debug-hud hidden" id="debug-hud"></div>
+
+  <!-- Transient Toast -->
+  <div class="toast" id="toast"></div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="modal-settings">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 data-i18n="settings_title">Cài đặt LyricOverlay</h3>
+        <button class="icon-btn modal-close" data-close="modal-settings">
+          <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-tabs" id="settings-tabs">
+        <button class="tab-btn active" data-tab="st-visual" data-i18n="tab_visual">Giao diện</button>
+        <button class="tab-btn" data-tab="st-sync" data-i18n="tab_sync">Đồng bộ & AI</button>
+        <button class="tab-btn" data-tab="st-lang" data-i18n="tab_lang_api">Ngôn ngữ & API</button>
+        <button class="tab-btn" data-tab="st-about" data-i18n="tab_about">Giới thiệu</button>
+      </div>
+      <div class="modal-body">
+        <!-- Tab 1: Visual -->
+        <div class="tab-pane" id="st-visual">
+          <div class="form-row">
+            <label data-i18n="preset_label">Chế độ giao diện nhanh</label>
+            <select class="field-select" id="cfg-preset">
+              <option value="minimal">Minimal</option>
+              <option value="standard">Standard</option>
+              <option value="full">Full</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label data-i18n="line_mode_label">Số dòng lời hiển thị</label>
+            <select class="field-select" id="cfg-line-mode">
+              <option value="0" data-i18n="line_1">1 dòng</option>
+              <option value="1" data-i18n="line_2">2 dòng</option>
+              <option value="2" data-i18n="line_3">3+ dòng (Mượt)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label data-i18n="align_label">Căn lề lời</label>
+            <select class="field-select" id="cfg-align">
+              <option value="0" data-i18n="align_center">Giữa</option>
+              <option value="1" data-i18n="align_left">Trái</option>
+              <option value="2" data-i18n="align_right">Phải</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label data-i18n="font_size_label">Cỡ chữ chính</label>
+            <div style="display:flex;align-items:center;gap:8px">
+              <input type="range" id="cfg-font-size" min="14" max="38" value="21" />
+              <span id="cfg-font-size-val" class="time-label">21px</span>
+            </div>
+          </div>
+          <div class="form-row">
+            <label data-i18n="bg_opacity_label">Độ mờ nền tối</label>
+            <div style="display:flex;align-items:center;gap:8px">
+              <input type="range" id="cfg-bg-opacity" min="25" max="95" value="84" />
+              <span id="cfg-bg-opacity-val" class="time-label">84%</span>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="cfg-acrylic" data-i18n="acrylic_label">Hiệu ứng kính mờ Windows Acrylic</label>
+            <input type="checkbox" id="cfg-acrylic" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-always-top" data-i18n="always_top_bar">Luôn hiện thanh công cụ phía trên</label>
+            <input type="checkbox" id="cfg-always-top" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-ghost-lock" data-i18n="ghost_on_lock">Xuyên chuột khi khoá vị trí (Ghost Mode)</label>
+            <input type="checkbox" id="cfg-ghost-lock" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-auto-fs" data-i18n="auto_hide_fs">Tự ẩn khi mở ứng dụng toàn màn hình</label>
+            <input type="checkbox" id="cfg-auto-fs" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-startup" data-i18n="start_windows">Khởi động cùng Windows</label>
+            <input type="checkbox" id="cfg-startup" />
+          </div>
+        </div>
+
+        <!-- Tab 2: Sync & AI Audio -->
+        <div class="tab-pane hidden" id="st-sync">
+          <div class="form-row">
+            <label data-i18n="lookahead_label">Chuyển dòng sớm (Lookahead ms)</label>
+            <input type="number" class="field-input" id="cfg-lookahead" min="0" max="400" step="10" style="width:90px" />
+          </div>
+          <div class="form-row">
+            <label data-i18n="global_offset_label">Độ lệch chung (ms)</label>
+            <input type="number" class="field-input" id="cfg-global-offset" min="-5000" max="5000" step="50" style="width:90px" />
+          </div>
+          <div class="form-row">
+            <label id="lbl-dev-offset" data-i18n="device_offset_label">Độ lệch riêng cho thiết bị âm thanh hiện tại (ms)</label>
+            <input type="number" class="field-input" id="cfg-device-offset" min="-1000" max="1000" step="25" style="width:90px" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-auto-remix" data-i18n="auto_remix_label">Tự bắt nhịp Remix / Speed Up / Slowed</label>
+            <input type="checkbox" id="cfg-auto-remix" />
+          </div>
+          <div class="form-row">
+            <label data-i18n="manual_tempo_label">Tốc độ nhịp thủ công (Tempo)</label>
+            <div style="display:flex;align-items:center;gap:8px">
+              <input type="range" id="cfg-manual-tempo" min="75" max="135" value="100" />
+              <span id="cfg-manual-tempo-val" class="time-label">1.00x</span>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="cfg-beat-sync" data-i18n="beat_sync_label">Nghe nhịp WASAPI & giữ nhạc đệm trước đoạn rap</label>
+            <input type="checkbox" id="cfg-beat-sync" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-fp" data-i18n="fp_label">Nhận diện bài hát bằng âm thanh (AcoustID)</label>
+            <input type="checkbox" id="cfg-fp" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-whisper" data-i18n="whisper_label">Nghe lời đầu bằng Whisper (ggml-base.bin)</label>
+            <input type="checkbox" id="cfg-whisper" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-hotkeys" data-i18n="hotkeys_label">Phím tắt toàn cục</label>
+            <input type="checkbox" id="cfg-hotkeys" />
+          </div>
+        </div>
+
+        <!-- Tab 3: Language & Personal API Keys -->
+        <div class="tab-pane hidden" id="st-lang">
+          <div class="form-row">
+            <label data-i18n="app_lang_label">Ngôn ngữ giao diện</label>
+            <select class="field-select" id="cfg-app-lang"></select>
+          </div>
+          <div class="form-row">
+            <label for="cfg-en-trans" data-i18n="enable_trans_label">Bật dịch lời bài hát</label>
+            <input type="checkbox" id="cfg-en-trans" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-en-rom" data-i18n="enable_rom_label">Bật phiên âm (Romaji / Pinyin)</label>
+            <input type="checkbox" id="cfg-en-rom" />
+          </div>
+          <div class="form-row">
+            <label for="cfg-en-llm" data-i18n="enable_llm_label">Dịch ngữ cảnh cả bài bằng Groq LLM</label>
+            <input type="checkbox" id="cfg-en-llm" />
+          </div>
+          <div class="form-row">
+            <label data-i18n="target_lang_label">Dịch sang ngôn ngữ</label>
+            <select class="field-select" id="cfg-target-lang"></select>
+          </div>
+          <div class="form-col">
+            <label data-i18n="groq_key_label">Groq API Key</label>
+            <input type="password" class="field-input" id="cfg-groq-key" placeholder="gsk_..." />
+          </div>
+          <div class="form-col">
+            <label data-i18n="acoustid_key_label">AcoustID API Key</label>
+            <input type="password" class="field-input" id="cfg-acoustid-key" placeholder="AcoustID Client Key" />
+          </div>
+          <div class="form-col">
+            <label data-i18n="whisper_path_label">File model Whisper (.bin)</label>
+            <input type="text" class="field-input" id="cfg-whisper-path" />
+          </div>
+          <div class="form-col">
+            <label data-i18n="engine_status">Trạng thái động cơ cục bộ</label>
+            <div class="status-grid" id="engine-status-grid"></div>
+          </div>
+        </div>
+
+        <!-- Tab 4: About & Updater -->
+        <div class="tab-pane hidden" id="st-about">
+          <div class="list-card">
+            <div class="list-card-info">
+              <div class="list-card-title">LyricOverlay (Rust + Tauri v2)</div>
+              <div class="list-card-sub" id="about-version-label">v1.0.0-Rust</div>
+            </div>
+            <button class="btn accent" id="btn-check-update" data-i18n="check_update_btn">Kiểm tra bản mới</button>
+          </div>
+          <div id="update-status-box" class="list-card hidden">
+            <div class="list-card-info">
+              <div class="list-card-title" id="upd-title"></div>
+              <div class="list-card-preview" id="upd-notes"></div>
+            </div>
+          </div>
+          <div id="update-actions" class="hidden" style="display:flex;gap:8px;justify-content:flex-end">
+            <button class="btn" id="btn-update-exit" data-i18n="update_on_exit_btn">Tải sẵn, áp dụng khi thoát</button>
+            <button class="btn accent" id="btn-update-now" data-i18n="update_now_btn">Cập nhật & Khởi động lại</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn modal-close" data-close="modal-settings" data-i18n="close_btn">Đóng</button>
+        <button class="btn accent" id="btn-save-settings" data-i18n="save_btn">Lưu thay đổi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Search / YouTube / Paste Lyrics Modal -->
+  <div class="modal-backdrop hidden" id="modal-search">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 data-i18n="search_title">Tìm kiếm / Video / Dán lời</h3>
+        <button class="icon-btn modal-close" data-close="modal-search">
+          <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-tabs" id="search-tabs">
+        <button class="tab-btn active" data-tab="sr-online" data-i18n="tab_search_lyrics">Tìm lời online</button>
+        <button class="tab-btn" data-tab="sr-video" data-i18n="tab_search_video">Mở Video YouTube</button>
+        <button class="tab-btn" data-tab="sr-paste" data-i18n="tab_paste_lrc">Dán lời / LRC</button>
+      </div>
+      <div class="modal-body">
+        <div class="tab-pane" id="sr-online">
+          <div style="display:flex;gap:6px">
+            <input type="text" class="field-input" id="search-lyrics-input" style="flex:1" data-i18n-placeholder="search_placeholder" />
+            <button class="btn accent" id="btn-do-search-lyrics" data-i18n="search_btn">Tìm</button>
+          </div>
+          <div class="list-box" id="search-lyrics-results"></div>
+        </div>
+        <div class="tab-pane hidden" id="sr-video">
+          <div style="display:flex;gap:6px">
+            <input type="text" class="field-input" id="search-video-input" style="flex:1" data-i18n-placeholder="video_placeholder" />
+            <button class="btn accent" id="btn-do-play-video" data-i18n="play_btn">Phát</button>
+          </div>
+          <div class="list-card-sub" id="video-resolve-status"></div>
+        </div>
+        <div class="tab-pane hidden" id="sr-paste">
+          <input type="text" class="field-input" id="paste-title" placeholder="Title" />
+          <textarea class="field-textarea" id="paste-lrc-text" data-i18n-placeholder="paste_placeholder"></textarea>
+          <div style="display:flex;justify-content:flex-end">
+            <button class="btn accent" id="btn-apply-paste" data-i18n="apply_pin_btn">Áp dụng & Ghim</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- YouTube Playlist Modal (Collapsible Import Bar auto-hides after importing!) -->
+  <div class="modal-backdrop hidden" id="modal-playlist">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 data-i18n="playlist_title">Danh sách phát YouTube</h3>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn" id="btn-toggle-pl-import" data-i18n="add_playlist_btn">Thêm link Playlist</button>
+          <button class="icon-btn modal-close" data-close="modal-playlist">
+            <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="pl-import-row" class="hidden" style="display:flex;gap:6px">
+          <input type="text" class="field-input" id="pl-url-input" style="flex:1" data-i18n-placeholder="playlist_url_placeholder" />
+          <button class="btn accent" id="btn-do-pl-import" data-i18n="import_btn">Nhập danh sách</button>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <select class="field-select" id="pl-select" style="flex:1"></select>
+          <button class="btn" id="btn-pl-delete">X</button>
+        </div>
+        <div class="list-box" id="pl-tracks-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wrong Lyrics Top-5 Picker Modal -->
+  <div class="modal-backdrop hidden" id="modal-wrong">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 data-i18n="wrong_modal_title">Chọn lời bài hát đúng</h3>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn accent" id="btn-wrong-listen" data-i18n="menu_listen_audio">Nghe nhạc nhận diện</button>
+          <button class="icon-btn modal-close" data-close="modal-wrong">
+            <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="list-box" id="wrong-candidates-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
+

@@ -1,0 +1,567 @@
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaSessionSnapshot {
+    pub active: bool,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub app_id: String,
+    pub is_playing: bool,
+    pub duration: f64,
+    pub raw_position: f64,
+    pub last_updated_utc_ms: i64,
+    pub playback_rate: f64,
+    pub thumbnail_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Prev,
+    SeekAbsolute(f64),
+    SeekRelative(f64),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncDebugInfo {
+    pub raw_gsmtc_pos: f64,
+    pub compensated_pos: f64,
+    pub local_clock_pos: f64,
+    pub drift_ms: f64,
+    pub last_updated_age_ms: f64,
+    pub playback_rate: f64,
+    pub lookahead_ms: i32,
+    pub device_offset_ms: i32,
+    pub track_offset_ms: i32,
+    pub total_offset_ms: i32,
+    pub is_playing: bool,
+    pub slew_rate: f64,
+}
+
+/// Pure function: computes exact GSMTC playback position compensating `LastUpdatedTime`.
+/// `position = timeline.Position + (now_utc - timeline.LastUpdatedTime) * playback_rate` (when playing).
+pub fn compute_gsmtc_position(
+    raw_position: f64,
+    last_updated_utc_ms: i64,
+    now_utc_ms: i64,
+    playback_rate: f64,
+    is_playing: bool,
+    duration: f64,
+) -> (f64, f64) {
+    let rate = if playback_rate.is_finite() && playback_rate >= 0.25 && playback_rate <= 4.0 {
+        playback_rate
+    } else {
+        1.0
+    };
+    let age_ms = if last_updated_utc_ms > 0 {
+        (now_utc_ms - last_updated_utc_ms).clamp(0, 600_000) as f64
+    } else {
+        0.0
+    };
+    let mut pos = raw_position.max(0.0);
+    if is_playing && age_ms > 0.0 {
+        pos += (age_ms / 1000.0) * rate;
+    }
+    if duration > 1.0 {
+        pos = pos.min(duration + 1.0);
+    }
+    (pos, age_ms)
+}
+
+/// Anchored monotonic playback clock with smooth slew (< 200ms) and instant snap (>= 200ms).
+#[derive(Debug, Clone)]
+pub struct PlaybackClock {
+    anchor_pos: f64,
+    anchor_instant: Instant,
+    is_playing: bool,
+    base_rate: f64,
+    slew_rate_adjust: f64,
+    last_raw_pos: f64,
+    last_compensated_pos: f64,
+    last_age_ms: f64,
+    last_drift_ms: f64,
+    initialized: bool,
+}
+
+impl Default for PlaybackClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaybackClock {
+    pub fn new() -> Self {
+        Self {
+            anchor_pos: 0.0,
+            anchor_instant: Instant::now(),
+            is_playing: false,
+            base_rate: 1.0,
+            slew_rate_adjust: 0.0,
+            last_raw_pos: 0.0,
+            last_compensated_pos: 0.0,
+            last_age_ms: 0.0,
+            last_drift_ms: 0.0,
+            initialized: false,
+        }
+    }
+
+    pub fn reset(&mut self, initial_pos: f64, is_playing: bool, now: Instant) {
+        self.anchor_pos = initial_pos.max(0.0);
+        self.anchor_instant = now;
+        self.is_playing = is_playing;
+        self.base_rate = 1.0;
+        self.slew_rate_adjust = 0.0;
+        self.last_raw_pos = initial_pos.max(0.0);
+        self.last_compensated_pos = initial_pos.max(0.0);
+        self.last_age_ms = 0.0;
+        self.last_drift_ms = 0.0;
+        self.initialized = true;
+    }
+
+    pub fn current_position(&self, now: Instant) -> f64 {
+        if !self.initialized {
+            return 0.0;
+        }
+        if !self.is_playing {
+            return self.anchor_pos.max(0.0);
+        }
+        let dt = now.saturating_duration_since(self.anchor_instant).as_secs_f64();
+        let eff_rate = (self.base_rate + self.slew_rate_adjust).clamp(0.25, 4.0);
+        (self.anchor_pos + dt * eff_rate).max(0.0)
+    }
+
+    /// Synchronizes local clock from a GSMTC snapshot with anti-jump resume guard & <200ms slew.
+    pub fn sync_from_gsmtc(
+        &mut self,
+        raw_pos: f64,
+        last_updated_utc_ms: i64,
+        now_utc_ms: i64,
+        playback_rate: f64,
+        is_playing: bool,
+        duration: f64,
+        now_mono: Instant,
+    ) {
+        let rate = if playback_rate.is_finite() && playback_rate >= 0.25 && playback_rate <= 4.0 {
+            playback_rate
+        } else {
+            1.0
+        };
+        let (target_pos, age_ms) = compute_gsmtc_position(
+            raw_pos,
+            last_updated_utc_ms,
+            now_utc_ms,
+            rate,
+            is_playing,
+            duration,
+        );
+
+        self.last_raw_pos = raw_pos;
+        self.last_compensated_pos = target_pos;
+        self.last_age_ms = age_ms;
+
+        if !self.initialized {
+            self.anchor_pos = target_pos;
+            self.anchor_instant = now_mono;
+            self.is_playing = is_playing;
+            self.base_rate = rate;
+            self.slew_rate_adjust = 0.0;
+            self.last_drift_ms = 0.0;
+            self.initialized = true;
+            return;
+        }
+
+        let local_now = self.current_position(now_mono);
+        let err = target_pos - local_now;
+        self.last_drift_ms = err * 1000.0;
+
+        let was_playing = self.is_playing;
+        self.is_playing = is_playing;
+        self.base_rate = rate;
+
+        if !is_playing {
+            // Freeze cleanly at target position when paused
+            self.anchor_pos = target_pos;
+            self.anchor_instant = now_mono;
+            self.slew_rate_adjust = 0.0;
+            return;
+        }
+
+        // Guard resume jitter: when transitioning paused -> playing, if GSMTC briefly reports
+        // a stale timestamp slightly behind our paused position (within 1.5s), stay anchored gently.
+        if !was_playing && err < 0.0 && err > -1.5 && age_ms > 500.0 {
+            self.anchor_pos = local_now;
+            self.anchor_instant = now_mono;
+            self.slew_rate_adjust = 0.0;
+            return;
+        }
+
+        if err.abs() >= 0.20 {
+            // Large jump (user seek / track switch / cold resume): snap immediately
+            self.anchor_pos = target_pos;
+            self.anchor_instant = now_mono;
+            self.slew_rate_adjust = 0.0;
+        } else if err.abs() >= 0.015 {
+            // Smooth slew over ~0.6s so lyrics never stutter or micro-jump
+            self.anchor_pos = local_now;
+            self.anchor_instant = now_mono;
+            self.slew_rate_adjust = (err / 0.6).clamp(-0.18, 0.18);
+        } else {
+            self.anchor_pos = local_now;
+            self.anchor_instant = now_mono;
+            self.slew_rate_adjust = 0.0;
+        }
+    }
+
+    pub fn debug_info(
+        &self,
+        now_mono: Instant,
+        lookahead_ms: i32,
+        device_offset_ms: i32,
+        track_offset_ms: i32,
+    ) -> SyncDebugInfo {
+        let local_pos = self.current_position(now_mono);
+        SyncDebugInfo {
+            raw_gsmtc_pos: self.last_raw_pos,
+            compensated_pos: self.last_compensated_pos,
+            local_clock_pos: local_pos,
+            drift_ms: self.last_drift_ms,
+            last_updated_age_ms: self.last_age_ms,
+            playback_rate: self.base_rate,
+            lookahead_ms,
+            device_offset_ms,
+            track_offset_ms,
+            total_offset_ms: lookahead_ms + device_offset_ms + track_offset_ms,
+            is_playing: self.is_playing,
+            slew_rate: self.base_rate + self.slew_rate_adjust,
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_gsmtc {
+    use super::*;
+    use base64::Engine;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use windows::Foundation::TypedEventHandler;
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows::Storage::Streams::DataReader;
+
+    /// Converts WinRT `DateTime.UniversalTime` (100ns ticks since 1601-01-01) to Unix epoch ms.
+    fn winrt_datetime_to_unix_ms(universal_time_100ns: i64) -> i64 {
+        const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+        if universal_time_100ns <= EPOCH_DIFF_100NS {
+            return 0;
+        }
+        (universal_time_100ns - EPOCH_DIFF_100NS) / 10_000
+    }
+
+    fn pick_best_session(
+        mgr: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Option<GlobalSystemMediaTransportControlsSession> {
+        if let Ok(cur) = mgr.GetCurrentSession() {
+            if let Ok(info) = cur.GetPlaybackInfo() {
+                if info.PlaybackStatus().ok()
+                    == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                {
+                    return Some(cur);
+                }
+            }
+            // Check if another session is actively Playing
+            if let Ok(sessions) = mgr.GetSessions() {
+                let count = sessions.Size().unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(s) = sessions.GetAt(i) {
+                        if let Ok(info) = s.GetPlaybackInfo() {
+                            if info.PlaybackStatus().ok()
+                                == Some(
+                                    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                                )
+                            {
+                                return Some(s);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(cur);
+        }
+        None
+    }
+
+    fn read_thumbnail_data_url(
+        session: &GlobalSystemMediaTransportControlsSession,
+    ) -> Option<String> {
+        let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+        let thumb_ref = props.Thumbnail().ok()?;
+        let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+        let size = stream.Size().ok()? as u32;
+        if size == 0 || size > 1_500_000 {
+            return None;
+        }
+        let reader = DataReader::CreateDataReader(&stream).ok()?;
+        let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
+        let mut buf = vec![0u8; loaded as usize];
+        reader.ReadBytes(&mut buf).ok()?;
+        let mime = stream
+            .ContentType()
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| s.starts_with("image/"))
+            .unwrap_or_else(|| "image/jpeg".to_string());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+        Some(format!("data:{mime};base64,{b64}"))
+    }
+
+    fn read_session_snapshot(
+        session: &GlobalSystemMediaTransportControlsSession,
+        last_thumb_key: &mut String,
+        cached_thumb: &mut Option<String>,
+    ) -> MediaSessionSnapshot {
+        let mut snap = MediaSessionSnapshot {
+            active: true,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+
+        if let Ok(app) = session.SourceAppUserModelId() {
+            snap.app_id = app.to_string();
+        }
+
+        if let Ok(pb) = session.GetPlaybackInfo() {
+            if let Ok(st) = pb.PlaybackStatus() {
+                snap.is_playing =
+                    st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            }
+            if let Ok(rate_ref) = pb.PlaybackRate() {
+                if let Ok(r) = rate_ref.Value() {
+                    if r.is_finite() && r >= 0.25 && r <= 4.0 {
+                        snap.playback_rate = r;
+                    }
+                }
+            }
+        }
+
+        if let Ok(tl) = session.GetTimelineProperties() {
+            let start = tl
+                .StartTime()
+                .map(|t| t.Duration as f64 / 10_000_000.0)
+                .unwrap_or(0.0);
+            let end = tl
+                .EndTime()
+                .map(|t| t.Duration as f64 / 10_000_000.0)
+                .unwrap_or(0.0);
+            let pos = tl
+                .Position()
+                .map(|t| t.Duration as f64 / 10_000_000.0)
+                .unwrap_or(0.0);
+            let upd = tl
+                .LastUpdatedTime()
+                .map(|dt| winrt_datetime_to_unix_ms(dt.UniversalTime))
+                .unwrap_or(0);
+            snap.duration = (end - start).max(0.0);
+            snap.raw_position = (pos - start).max(0.0);
+            snap.last_updated_utc_ms = upd;
+        }
+
+        if let Ok(op) = session.TryGetMediaPropertiesAsync() {
+            if let Ok(props) = op.get() {
+                if let Ok(t) = props.Title() {
+                    snap.title = t.to_string();
+                }
+                if let Ok(a) = props.Artist() {
+                    snap.artist = a.to_string();
+                }
+                if let Ok(al) = props.AlbumTitle() {
+                    snap.album = al.to_string();
+                }
+            }
+        }
+
+        let thumb_key = format!("{}|{}", snap.title, snap.artist);
+        if !snap.title.is_empty() && thumb_key != *last_thumb_key {
+            *last_thumb_key = thumb_key;
+            *cached_thumb = read_thumbnail_data_url(session);
+        }
+        snap.thumbnail_data_url = cached_thumb.clone();
+        snap
+    }
+
+    /// Spawns the event-driven Windows GSMTC worker on a dedicated OS thread (never blocks UI!).
+    /// Listens to CurrentSessionChanged + TimelinePropertiesChanged + PlaybackInfoChanged + MediaPropertiesChanged,
+    /// with a gentle 1.5s fallback poll solely for drift calibration.
+    pub fn spawn_gsmtc_listener(
+        snap_tx: mpsc::UnboundedSender<MediaSessionSnapshot>,
+        mut cmd_rx: mpsc::UnboundedReceiver<MediaCommand>,
+    ) {
+        std::thread::Builder::new()
+            .name("lyric-gsmtc".to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("gsmtc runtime");
+
+                rt.block_on(async move {
+                    let wake = Arc::new(Notify::new());
+                    let mgr = loop {
+                        match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                            .and_then(|op| op.get())
+                        {
+                            Ok(m) => break m,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        }
+                    };
+
+                    // Subscribe to CurrentSessionChanged & SessionsChanged
+                    {
+                        let w1 = Arc::clone(&wake);
+                        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                            w1.notify_one();
+                            Ok(())
+                        }));
+                        let w2 = Arc::clone(&wake);
+                        let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                            w2.notify_one();
+                            Ok(())
+                        }));
+                    }
+
+                    let bound_app_id = Arc::new(Mutex::new(String::new()));
+                    let mut active_session: Option<GlobalSystemMediaTransportControlsSession> = None;
+                    let mut last_thumb_key = String::new();
+                    let mut cached_thumb: Option<String> = None;
+
+                    let bind_events = |sess: &GlobalSystemMediaTransportControlsSession,
+                                       wake_ref: &Arc<Notify>| {
+                        let w_tl = Arc::clone(wake_ref);
+                        let _ = sess.TimelinePropertiesChanged(&TypedEventHandler::new(
+                            move |_, _| {
+                                w_tl.notify_one();
+                                Ok(())
+                            },
+                        ));
+                        let w_pb = Arc::clone(wake_ref);
+                        let _ = sess.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                            w_pb.notify_one();
+                            Ok(())
+                        }));
+                        let w_md = Arc::clone(wake_ref);
+                        let _ = sess.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                            w_md.notify_one();
+                            Ok(())
+                        }));
+                    };
+
+                    loop {
+                        // Drain any pending media commands first
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            if active_session.is_none() {
+                                active_session = pick_best_session(&mgr);
+                            }
+                            if let Some(sess) = active_session.as_ref() {
+                                match cmd {
+                                    MediaCommand::PlayPause => {
+                                        let _ = sess.TryTogglePlayPauseAsync();
+                                    }
+                                    MediaCommand::Next => {
+                                        let _ = sess.TrySkipNextAsync();
+                                    }
+                                    MediaCommand::Prev => {
+                                        let _ = sess.TrySkipPreviousAsync();
+                                    }
+                                    MediaCommand::SeekAbsolute(sec) => {
+                                        let ticks = (sec.max(0.0) * 10_000_000.0) as i64;
+                                        let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                    }
+                                    MediaCommand::SeekRelative(delta) => {
+                                        if let Ok(tl) = sess.GetTimelineProperties() {
+                                            let cur = tl
+                                                .Position()
+                                                .map(|t| t.Duration as f64 / 10_000_000.0)
+                                                .unwrap_or(0.0);
+                                            let target = (cur + delta).max(0.0);
+                                            let ticks = (target * 10_000_000.0) as i64;
+                                            let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Refresh active session and subscribe if changed
+                        let picked = pick_best_session(&mgr);
+                        if let Some(sess) = picked {
+                            let new_id = sess
+                                .SourceAppUserModelId()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default();
+                            let need_bind = {
+                                let mut guard = bound_app_id.lock().unwrap();
+                                if *guard != new_id || active_session.is_none() {
+                                    *guard = new_id;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if need_bind {
+                                bind_events(&sess, &wake);
+                            }
+                            let snap = read_session_snapshot(
+                                &sess,
+                                &mut last_thumb_key,
+                                &mut cached_thumb,
+                            );
+                            let _ = snap_tx.send(snap);
+                            active_session = Some(sess);
+                        } else {
+                            active_session = None;
+                            let _ = snap_tx.send(MediaSessionSnapshot::default());
+                        }
+
+                        // Event-driven wait with 1.5s gentle calibration poll (or instant command/event wake!)
+                        tokio::select! {
+                            _ = wake.notified() => {}
+                            Some(cmd) = cmd_rx.recv() => {
+                                if let Some(sess) = &active_session {
+                                    match cmd {
+                                        MediaCommand::PlayPause => { let _ = sess.TryTogglePlayPauseAsync(); }
+                                        MediaCommand::Next => { let _ = sess.TrySkipNextAsync(); }
+                                        MediaCommand::Prev => { let _ = sess.TrySkipPreviousAsync(); }
+                                        MediaCommand::SeekAbsolute(sec) => {
+                                            let ticks = (sec.max(0.0) * 10_000_000.0) as i64;
+                                            let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                        }
+                                        MediaCommand::SeekRelative(delta) => {
+                                            if let Ok(tl) = sess.GetTimelineProperties() {
+                                                let cur = tl.Position().map(|t| t.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
+                                                let ticks = ((cur + delta).max(0.0) * 10_000_000.0) as i64;
+                                                let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+                        }
+                    }
+                });
+            })
+            .ok();
+    }
+}
+
+#[cfg(windows)]
+pub use win_gsmtc::spawn_gsmtc_listener;
+

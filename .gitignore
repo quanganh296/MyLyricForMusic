@@ -1,27 +1,32 @@
-# Python & Virtual Environments
+# Rust / Tauri build artifacts
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Packaged binaries, native helper tools & local AI models (not committed to git)
+*.exe
+*.dll
+*.bin
+bin/
+dist/
+build/
+
+# Local user settings, personal API keys, playlists & runtime cache (NEVER commit secrets!)
+config.json
+secrets.local.json
+playlists.json
+cache/
+.env
+*.log
+
+# Legacy Python ignores (kept clean)
 .venv/
-venv/
-env/
 __pycache__/
 *.py[cod]
-*$py.class
-
-# PyInstaller build artifacts & local packaged binary (published via GitHub Releases)
-build/
-dist/
-*.exe
-
-# Local runtime cache & personal user settings
-cache/
-config.json
-lyrics-overlay/
-
-# Temporary / scratch test scripts
-scratch_*.py
-*.log
 
 # OS / IDE files
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+

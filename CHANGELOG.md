@@ -1,4 +1,16 @@
-# Lịch sử cập nhật LyricNow
+# Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
+
+## v1.0.0-Rust
+- **Viết lại toàn diện bằng Rust + Tauri v2 (`LyricOverlay.exe`):**
+  - Chuyển toàn bộ lõi từ Python/PyQt6 sang **Rust native + WebView2 (Tauri v2)** — loại bỏ hoàn toàn lỗi `Failed to load Python DLL`, giảm mạnh bộ nhớ và khởi động tức thì, file thực thi gọn nhẹ.
+  - **Giao diện tối giản, dịu mắt khi làm việc**: nền kính mờ thật **Windows DWM Acrylic** (`SetWindowCompositionAttribute`), tông màu tối dịu không chói mắt, không rối nút; hiệu ứng chuyển dòng lời mượt **60 FPS** bằng GPU CSS `transform` (lời cũ thu nhỏ và lướt lên, lời mới lướt lên tâm điểm và phóng to, lời sắp tới giữ nguyên kích thước thường và màu dịu chờ tới lượt).
+  - Giữ đầy đủ chế độ **Lyric | Karaoke | Video**, **Pill / Dock (~48px dán mép trên/dưới)**, **3 preset (Minimal / Standard / Full)**, thanh phát nhạc & chip âm lượng/Bluetooth luôn hiện (trừ khi bật Pill), cụm nút **Thu nhỏ / Phóng to / Đóng** ngay cạnh menu `⋯`, và **8 ngôn ngữ giao diện** (`vi`, `en`, `ja`, `zh`, `ko`, `th`, `es`, `fr`).
+- **Trí tuệ nhận diện bài hát, đồng bộ nhịp & dịch lời ngữ cảnh:**
+  - **Nhận diện âm thanh gốc thuần Rust (`rusty-chromaprint` + AcoustID)** trực tiếp từ luồng **Windows WASAPI Loopback** (không cần micro hay `fpcalc.exe` ngoài) để tự truy ra chính xác bài gốc khi tiêu đề mơ hồ hoặc là bản Remix.
+  - **Hỗ trợ Whisper ngoại tuyến (`whisper-cli.exe` + `ggml-base.bin`)** kết hợp dự phòng Groq Whisper (`whisper-large-v3-turbo`) để nghe các câu hát đầu, tự nhận bài gốc và căn mốc nhịp Remix / Speed-Up / Slowed chính xác.
+  - **Dịch ngữ cảnh trọn bài bằng Groq LLM (`llama-3.3-70b-versatile`)** kèm phiên âm Romaji/Pinyin đồng nhất điệp khúc và lưu cache vĩnh viễn trên đĩa (tự chuyển về Google Translate nếu chưa cấu hình API key).
+  - **Đồng bộ Windows GSMTC hướng sự kiện (Event-driven)** bù `LastUpdatedTime`, đồng hồ nội bộ `PlaybackClock` hiệu chỉnh trượt mượt (`slew < 200ms`), giữ trạng thái `... (Nhạc đệm) ...` trước đoạn rap bằng DSP 3 dải tần WASAPI, tự trả về `1.00x` khi nghe bản gốc, và dừng toàn bộ luồng thu âm / vòng vẽ (0% CPU) khi tạm dừng hoặc thu nhỏ.
+  - **Bộ cập nhật GitHub Releases nhẹ nhàng**: kiểm tra theo chu kỳ 45 phút bằng `ETag`/`If-None-Match`, xác thực toàn vẹn `SHA-256` qua `SHA256SUMS.txt`, hỗ trợ áp dụng khi thoát hoặc khởi động lại ngay bằng rename-swap an toàn trên Windows.
 
 ## v1.3.2
 - **Đồng bộ lời siêu mượt & chính xác tuyệt đối (Phase 1):**

@@ -1,0 +1,1281 @@
+import { I18N, LANG_NAMES, tr } from "./i18n.js";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+// ============================================================================
+// Application Reactive State
+// ============================================================================
+
+const state = {
+  config: null,
+  playlists: { playlists: [], active_playlist_id: null, active_index: 0 },
+  capabilities: null,
+  audio: null,
+  batteries: [],
+  track: null,
+  lyrics: null,
+  translation: null,
+  ghostMode: false,
+  debugHud: false,
+  isPlaying: false,
+  position: 0,
+  duration: 0,
+  activeLineIdx: -2,
+  wordIdx: -1,
+  lineProgress: 0,
+  breakHold: false,
+  pendingRelease: null,
+  hlsInstance: null,
+  internalVideoActive: false,
+};
+
+// Persistent DOM elements mapped by lyric line index for smooth 60fps CSS transform glides!
+const renderedLineEls = new Map();
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg, ms = 2200) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("visible");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.remove("visible"), ms);
+}
+
+function fmtTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const s = Math.floor(sec);
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${r < 10 ? "0" : ""}${r}`;
+}
+
+function lang() {
+  return state.config?.app_lang || "vi";
+}
+
+// ============================================================================
+// Localization & Visual Theme Application
+// ============================================================================
+
+function applyI18n() {
+  const l = lang();
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.getAttribute("data-i18n");
+    if (key) el.textContent = tr(l, key);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    const key = el.getAttribute("data-i18n-placeholder");
+    if (key) el.setAttribute("placeholder", tr(l, key));
+  });
+}
+
+function applyVisualConfig() {
+  const cfg = state.config;
+  if (!cfg) return;
+  const root = document.documentElement;
+  root.style.setProperty("--font-family", `"${cfg.font_family || "Segoe UI"}", system-ui, sans-serif`);
+  root.style.setProperty("--font-size", `${cfg.font_size || 21}px`);
+  root.style.setProperty("--color-highlight", cfg.color_highlight || "#eef2f7");
+  root.style.setProperty("--color-accent", cfg.color_accent || "#7dd3fc");
+  root.style.setProperty("--bg-alpha", String(Math.max(0.25, Math.min(0.95, cfg.bg_opacity ?? 0.84))));
+  const stepY = Math.round((cfg.font_size || 21) * 2.55);
+  root.style.setProperty("--step-y", `${stepY}px`);
+
+  const shell = $("app-shell");
+  shell.classList.toggle("always-top-bar", !!cfg.always_show_controls);
+  shell.classList.toggle("dock-pill", cfg.dock_mode === "top" || cfg.dock_mode === "bottom");
+
+  // Segmented mode buttons
+  document.querySelectorAll("#mode-segmented .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.mode) === cfg.display_mode);
+  });
+
+  // Alignment & line count classes
+  const stage = $("lyric-stage");
+  stage.classList.remove("align-center", "align-left", "align-right", "line-mode-0", "line-mode-1", "line-mode-2");
+  stage.classList.add(
+    cfg.align_mode === 1 ? "align-left" : cfg.align_mode === 2 ? "align-right" : "align-center"
+  );
+  stage.classList.add(`line-mode-${cfg.line_mode ?? 2}`);
+
+  // Video split pane visibility
+  const showVideo = cfg.display_mode === 1 || (cfg.display_mode === 3 && cfg.karaoke_show_video);
+  $("video-pane").classList.toggle("hidden", !showVideo);
+
+  // Overflow menu badges
+  $("mb-trans").textContent = cfg.enable_translation ? "ON" : "OFF";
+  $("mb-rom").textContent = cfg.enable_romanization ? "ON" : "OFF";
+
+  // Refresh translation / romanization text visibility on active rendered lines
+  refreshTranslationBindings();
+}
+
+// ============================================================================
+// Smooth 60fps Apple Music-Style Lyric Stack Renderer
+// ============================================================================
+
+function clearLyricViewport() {
+  const vp = $("lyric-viewport");
+  vp.innerHTML = "";
+  renderedLineEls.clear();
+  state.activeLineIdx = -2;
+}
+
+function createLineElement(idx) {
+  const line = state.lyrics?.lines?.[idx];
+  const el = document.createElement("div");
+  el.className = "lyric-item slot-enter";
+  el.dataset.idx = String(idx);
+
+  const main = document.createElement("div");
+  main.className = "line-main";
+  main.textContent = line ? line.text : "";
+
+  const rom = document.createElement("div");
+  rom.className = "line-romaji";
+
+  const trans = document.createElement("div");
+  trans.className = "line-trans";
+
+  el.append(main, rom, trans);
+  applyLineExtras(idx, el);
+  return el;
+}
+
+function applyLineExtras(idx, el) {
+  const cfg = state.config;
+  const bundle = state.translation;
+  const romEl = el.querySelector(".line-romaji");
+  const transEl = el.querySelector(".line-trans");
+  if (!romEl || !transEl) return;
+
+  const romText = cfg?.enable_romanization && bundle?.romanizations?.[idx] ? bundle.romanizations[idx] : "";
+  const trText = cfg?.enable_translation && bundle?.translations?.[idx] ? bundle.translations[idx] : "";
+
+  romEl.textContent = romText;
+  romEl.classList.toggle("has-text", Boolean(romText));
+  transEl.textContent = trText;
+  transEl.classList.toggle("has-text", Boolean(trText));
+}
+
+function refreshTranslationBindings() {
+  for (const [idx, el] of renderedLineEls.entries()) {
+    applyLineExtras(idx, el);
+  }
+}
+
+function updateKaraokeVisual(activeIdx, lineProgress, wordIdx) {
+  const cfg = state.config;
+  if (!cfg || !state.lyrics || activeIdx < 0) return;
+  const el = renderedLineEls.get(activeIdx);
+  if (!el) return;
+  const mainEl = el.querySelector(".line-main");
+  if (!mainEl) return;
+
+  const line = state.lyrics.lines[activeIdx];
+  if (!line) return;
+
+  if (cfg.display_mode !== 3) {
+    // Non-karaoke mode: crisp plain text
+    if (mainEl.classList.contains("karaoke-gradient") || mainEl.dataset.wordRendered === "1") {
+      mainEl.classList.remove("karaoke-gradient");
+      mainEl.dataset.wordRendered = "0";
+      mainEl.textContent = line.text;
+    }
+    return;
+  }
+
+  // Karaoke Mode: word-level timestamps when available, else calm smooth line gradient sweep
+  if (Array.isArray(line.words) && line.words.length > 0) {
+    mainEl.classList.remove("karaoke-gradient");
+    if (mainEl.dataset.wordRendered !== "1") {
+      mainEl.innerHTML = "";
+      line.words.forEach((w, wi) => {
+        const sp = document.createElement("span");
+        sp.className = "k-word";
+        sp.textContent = w.text;
+        sp.dataset.wi = String(wi);
+        mainEl.appendChild(sp);
+      });
+      mainEl.dataset.wordRendered = "1";
+    }
+    mainEl.querySelectorAll(".k-word").forEach((sp, wi) => {
+      sp.classList.toggle("sung", wi <= wordIdx);
+    });
+  } else {
+    if (mainEl.dataset.wordRendered === "1") {
+      mainEl.dataset.wordRendered = "0";
+      mainEl.textContent = line.text;
+    }
+    mainEl.classList.add("karaoke-gradient");
+    mainEl.style.setProperty("--k-pct", `${(lineProgress * 100).toFixed(1)}%`);
+  }
+}
+
+function updateLyricWindow(newIdx, breakHold) {
+  const lyr = state.lyrics;
+  const emptyEl = $("empty-state");
+  const breakEl = $("break-indicator");
+
+  if (!lyr || !Array.isArray(lyr.lines) || lyr.lines.length === 0 || lyr.uncertain) {
+    clearLyricViewport();
+    emptyEl.classList.remove("hidden");
+    breakEl.classList.add("hidden");
+    if (state.track) {
+      $("empty-main").textContent = tr(lang(), "no_lyrics");
+      $("empty-sub").textContent = tr(lang(), "no_lyrics_sub");
+    } else {
+      $("empty-main").textContent = tr(lang(), "waiting_media");
+      $("empty-sub").textContent = tr(lang(), "waiting_sub");
+    }
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+
+  if (newIdx < 0) {
+    // Intro period before first lyric line
+    breakEl.textContent = tr(lang(), "intro_hold");
+    breakEl.classList.remove("hidden");
+  } else if (breakHold) {
+    breakEl.textContent = tr(lang(), "break_hold");
+    breakEl.classList.remove("hidden");
+  } else {
+    breakEl.classList.add("hidden");
+  }
+
+  if (newIdx === state.activeLineIdx) return;
+  const prevActive = state.activeLineIdx;
+  state.activeLineIdx = newIdx;
+
+  // Reset karaoke styles on previous active line cleanly
+  if (prevActive >= 0 && renderedLineEls.has(prevActive)) {
+    const prevEl = renderedLineEls.get(prevActive);
+    const pm = prevEl.querySelector(".line-main");
+    if (pm && (pm.classList.contains("karaoke-gradient") || pm.dataset.wordRendered === "1")) {
+      pm.classList.remove("karaoke-gradient");
+      pm.dataset.wordRendered = "0";
+      pm.textContent = lyr.lines[prevActive]?.text || "";
+    }
+  }
+
+  const vp = $("lyric-viewport");
+  const targetIndices = new Set();
+  const minI = Math.max(0, newIdx - 2);
+  const maxI = Math.min(lyr.lines.length - 1, Math.max(2, newIdx + 2));
+  for (let i = minI; i <= maxI; i++) {
+    targetIndices.add(i);
+  }
+
+  // Ensure elements exist for all visible slots
+  const newlyAdded = [];
+  for (const idx of targetIndices) {
+    if (!renderedLineEls.has(idx)) {
+      const el = createLineElement(idx);
+      vp.appendChild(el);
+      renderedLineEls.set(idx, el);
+      newlyAdded.push(el);
+    }
+  }
+
+  // Force one layout flush for newly inserted elements so they glide smoothly from slot-enter!
+  if (newlyAdded.length > 0) {
+    void vp.offsetHeight;
+  }
+
+  // Assign target slot classes -> triggers 60fps CSS transform glide & scale!
+  for (const [idx, el] of renderedLineEls.entries()) {
+    el.classList.remove(
+      "slot-out-top", "slot-prev2", "slot-prev", "slot-active", "slot-next", "slot-next2", "slot-enter"
+    );
+    const diff = idx - newIdx;
+    if (diff < -2) {
+      el.classList.add("slot-out-top");
+      setTimeout(() => {
+        if (renderedLineEls.get(idx) === el && Math.abs(idx - state.activeLineIdx) > 2) {
+          el.remove();
+          renderedLineEls.delete(idx);
+        }
+      }, 380);
+    } else if (diff === -2) {
+      el.classList.add("slot-prev2");
+    } else if (diff === -1) {
+      el.classList.add("slot-prev");
+    } else if (diff === 0) {
+      el.classList.add("slot-active");
+    } else if (diff === 1) {
+      el.classList.add("slot-next");
+    } else if (diff === 2) {
+      el.classList.add("slot-next2");
+    } else {
+      el.classList.add("slot-enter");
+      setTimeout(() => {
+        if (renderedLineEls.get(idx) === el && Math.abs(idx - state.activeLineIdx) > 2) {
+          el.remove();
+          renderedLineEls.delete(idx);
+        }
+      }, 380);
+    }
+  }
+}
+
+// ============================================================================
+// Track Meta, Title Marquee & Playlist Pill
+// ============================================================================
+
+function updateTrackHeader() {
+  const titleEl = $("track-title");
+  if (!state.track) {
+    titleEl.textContent = "LyricOverlay";
+    titleEl.classList.remove("scrolling");
+    return;
+  }
+  titleEl.textContent = state.track.display_title || state.track.raw_title || "LyricOverlay";
+  titleEl.classList.remove("scrolling");
+  requestAnimationFrame(() => {
+    const wrap = titleEl.parentElement;
+    if (wrap && titleEl.scrollWidth > wrap.clientWidth + 6) {
+      const dist = -(titleEl.scrollWidth - wrap.clientWidth + 24);
+      titleEl.style.setProperty("--scroll-dist", `${dist}px`);
+      titleEl.classList.add("scrolling");
+    }
+  });
+
+  // Show album/video thumbnail in video pane if not playing internal video
+  const thumbEl = $("video-thumb");
+  if (!state.internalVideoActive && state.track.thumbnail) {
+    thumbEl.src = state.track.thumbnail;
+    thumbEl.classList.remove("hidden");
+  } else {
+    thumbEl.classList.add("hidden");
+  }
+}
+
+function updatePlaylistPill() {
+  const pill = $("playlist-pill");
+  const pl = state.playlists.playlists.find((p) => p.id === state.playlists.active_playlist_id)
+    || state.playlists.playlists[0];
+  if (!pl) {
+    pill.classList.add("hidden");
+    return;
+  }
+  const idx = state.playlists.active_index || 0;
+  $("playlist-pill-name").textContent = `${pl.title} (${Math.min(idx + 1, pl.tracks.length)}/${pl.tracks.length})`;
+  pill.classList.remove("hidden");
+}
+
+function updateWrongButtonVisibility() {
+  const btn = $("btn-wrong-lyrics");
+  const lyr = state.lyrics;
+  if (!state.track) {
+    btn.classList.add("hidden");
+    return;
+  }
+  const showWarn = !lyr || lyr.uncertain || (lyr.candidates && lyr.candidates.length > 1);
+  btn.classList.toggle("hidden", !showWarn);
+  btn.classList.toggle("warn", !lyr || lyr.uncertain);
+}
+
+// ============================================================================
+// Internal HLS / MP4 Video Player
+// ============================================================================
+
+function playResolvedVideo(resolved) {
+  const video = $("video-player");
+  if (state.hlsInstance) {
+    state.hlsInstance.destroy();
+    state.hlsInstance = null;
+  }
+  state.internalVideoActive = true;
+  $("video-thumb").classList.add("hidden");
+
+  // Switch into Video+Lyric mode automatically when launching a video/playlist track
+  if (state.config && state.config.display_mode === 2) {
+    state.config.display_mode = 1;
+    applyVisualConfig();
+    invoke("update_config", { newConfig: state.config }).catch(() => {});
+  }
+
+  if (resolved.is_hls && window.Hls && window.Hls.isSupported()) {
+    const hls = new window.Hls({ enableWorker: true });
+    hls.loadSource(resolved.stream_url);
+    hls.attachMedia(video);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      video.play().catch(() => {});
+    });
+    state.hlsInstance = hls;
+  } else {
+    video.src = resolved.stream_url;
+    video.play().catch(() => {});
+  }
+}
+
+function initVideoEvents() {
+  const video = $("video-player");
+  const pushState = () => {
+    if (!state.internalVideoActive) return;
+    invoke("report_internal_player", {
+      active: true,
+      playing: !video.paused && !video.ended,
+      position: video.currentTime || 0,
+      duration: Number.isFinite(video.duration) ? video.duration : 0,
+    }).catch(() => {});
+  };
+  video.addEventListener("timeupdate", pushState);
+  video.addEventListener("play", pushState);
+  video.addEventListener("pause", pushState);
+  video.addEventListener("seeked", pushState);
+  video.addEventListener("ended", () => {
+    playNextPlaylistTrack();
+  });
+}
+
+async function playNextPlaylistTrack(delta = 1) {
+  const pl = state.playlists.playlists.find((p) => p.id === state.playlists.active_playlist_id);
+  if (!pl || !pl.tracks.length) {
+    invoke("media_control", { action: delta > 0 ? "next" : "prev", value: null });
+    return;
+  }
+  const nextIdx = (state.playlists.active_index + delta + pl.tracks.length) % pl.tracks.length;
+  try {
+    showToast(`${pl.tracks[nextIdx].title}`);
+    const resolved = await invoke("playlist_select_track", { playlistId: pl.id, trackIndex: nextIdx });
+    state.playlists.active_index = nextIdx;
+    updatePlaylistPill();
+    playResolvedVideo(resolved);
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+// ============================================================================
+// Audio & Bluetooth Battery Chip + Popup
+// ============================================================================
+
+function renderAudioAndBattery() {
+  const a = state.audio;
+  if (!a) return;
+  $("chip-vol").textContent = a.muted ? "MUTE" : `${a.volume_percent}%`;
+  $("vol-slider").value = String(a.volume_percent);
+  $("vol-slider-val").textContent = `${a.volume_percent}%`;
+
+  const btTag = $("chip-bt");
+  if (state.batteries && state.batteries.length > 0) {
+    const primary = state.batteries[0];
+    btTag.textContent = `BT ${primary.percent}%`;
+    btTag.classList.remove("hidden");
+  } else {
+    btTag.classList.add("hidden");
+  }
+
+  // Devices list in popup
+  const list = $("device-list");
+  list.innerHTML = "";
+  (a.devices || []).forEach((dev) => {
+    const row = document.createElement("button");
+    row.className = `device-row ${dev.is_default ? "selected" : ""}`;
+    row.textContent = dev.name;
+    row.onclick = async () => {
+      try {
+        await invoke("set_default_audio_device", { deviceId: dev.id });
+        const [newAudio, newBat] = await invoke("get_audio_and_battery");
+        state.audio = newAudio;
+        state.batteries = newBat;
+        renderAudioAndBattery();
+      } catch (e) {
+        showToast(String(e));
+      }
+    };
+    list.appendChild(row);
+  });
+
+  // Bluetooth battery list in popup
+  const btSec = $("bt-section");
+  const btList = $("bt-list");
+  if (state.batteries && state.batteries.length > 0) {
+    btSec.classList.remove("hidden");
+    btList.innerHTML = "";
+    state.batteries.forEach((b) => {
+      const r = document.createElement("div");
+      r.className = "device-row";
+      r.innerHTML = `<span>${b.name}</span><span class="bt-tag">${b.percent}%</span>`;
+      btList.appendChild(r);
+    });
+  } else {
+    btSec.classList.add("hidden");
+  }
+}
+
+// ============================================================================
+// Modals: Settings, Search, Playlist, Wrong Lyrics
+// ============================================================================
+
+function openModal(id) {
+  closeAllPopovers();
+  $(id).classList.remove("hidden");
+  if (id === "modal-settings") populateSettingsForm();
+  if (id === "modal-playlist") renderPlaylistModal();
+  if (id === "modal-wrong") renderWrongLyricsModal();
+}
+
+function closeModal(id) {
+  $(id).classList.add("hidden");
+}
+
+function closeAllPopovers() {
+  $("overflow-menu").classList.add("hidden");
+  $("audio-popup").classList.add("hidden");
+  $("app-shell").classList.remove("menu-open");
+}
+
+function populateSettingsForm() {
+  const c = state.config;
+  if (!c) return;
+  $("cfg-preset").value = c.ui_preset || "minimal";
+  $("cfg-line-mode").value = String(c.line_mode ?? 2);
+  $("cfg-align").value = String(c.align_mode ?? 0);
+  $("cfg-font-size").value = String(c.font_size || 21);
+  $("cfg-font-size-val").textContent = `${c.font_size || 21}px`;
+  const op = Math.round((c.bg_opacity ?? 0.84) * 100);
+  $("cfg-bg-opacity").value = String(op);
+  $("cfg-bg-opacity-val").textContent = `${op}%`;
+  $("cfg-acrylic").checked = !!c.acrylic_enabled;
+  $("cfg-always-top").checked = !!c.always_show_controls;
+  $("cfg-ghost-lock").checked = !!c.ghost_mode_on_lock;
+  $("cfg-auto-fs").checked = !!c.auto_hide_fullscreen;
+  $("cfg-startup").checked = !!c.start_with_windows;
+
+  $("cfg-lookahead").value = String(c.lyric_lookahead_ms ?? 120);
+  $("cfg-global-offset").value = String(Math.round((c.sync_offset || 0) * 1000));
+  const curDevId = state.audio?.default_device_id || "default";
+  const curDevOff = c.device_offsets_ms?.[curDevId]?.offset_ms ?? 0;
+  $("cfg-device-offset").value = String(curDevOff);
+  $("lbl-dev-offset").textContent = `${tr(lang(), "device_offset_label")} (${state.audio?.default_device_name || "Default"})`;
+  $("cfg-auto-remix").checked = !!c.auto_remix_sync;
+  $("cfg-beat-sync").checked = !!c.enable_audio_beat_sync;
+  $("cfg-fp").checked = !!c.enable_audio_fingerprint;
+  $("cfg-whisper").checked = !!c.enable_whisper_align;
+  $("cfg-hotkeys").checked = !!c.enable_global_hotkeys;
+
+  // Populate 8 languages
+  const fillLangSel = (selId, curVal) => {
+    const sel = $(selId);
+    sel.innerHTML = "";
+    Object.entries(LANG_NAMES).forEach(([code, label]) => {
+      const opt = document.createElement("option");
+      opt.value = code;
+      opt.textContent = label;
+      if (code === curVal) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  };
+  fillLangSel("cfg-app-lang", c.app_lang || "vi");
+  fillLangSel("cfg-target-lang", c.translate_lang || "vi");
+
+  $("cfg-en-trans").checked = !!c.enable_translation;
+  $("cfg-en-rom").checked = !!c.enable_romanization;
+  $("cfg-en-llm").checked = !!c.enable_llm_translation;
+  $("cfg-groq-key").value = c.groq_api_key || "";
+  $("cfg-acoustid-key").value = c.acoustid_api_key || "";
+  $("cfg-whisper-path").value = c.whisper_model_path || "ggml-base.bin";
+
+  renderEngineCapabilities();
+}
+
+function renderEngineCapabilities() {
+  const cap = state.capabilities;
+  if (!cap) return;
+  $("about-version-label").textContent = cap.app_version;
+  const grid = $("engine-status-grid");
+  const rows = [
+    ["Whisper Model (.bin)", cap.whisper_model_ready],
+    ["whisper-cli.exe", cap.whisper_cli_ready],
+    ["yt-dlp.exe", cap.ytdlp_ready],
+    ["Groq LLM API", cap.groq_configured],
+    ["AcoustID API", cap.acoustid_configured],
+  ];
+  grid.innerHTML = rows
+    .map(
+      ([name, ok]) =>
+        `<div class="status-pill"><span>${name}</span><span class="${ok ? "ok" : "off"}">${ok ? "READY" : "OFF"}</span></div>`
+    )
+    .join("");
+}
+
+async function saveSettingsFromForm() {
+  const c = { ...state.config };
+  c.ui_preset = $("cfg-preset").value;
+  c.line_mode = Number($("cfg-line-mode").value);
+  c.align_mode = Number($("cfg-align").value);
+  c.font_size = Number($("cfg-font-size").value);
+  c.bg_opacity = Number($("cfg-bg-opacity").value) / 100;
+  c.acrylic_enabled = $("cfg-acrylic").checked;
+  c.always_show_controls = $("cfg-always-top").checked;
+  c.ghost_mode_on_lock = $("cfg-ghost-lock").checked;
+  c.auto_hide_fullscreen = $("cfg-auto-fs").checked;
+  c.start_with_windows = $("cfg-startup").checked;
+
+  c.lyric_lookahead_ms = Number($("cfg-lookahead").value) || 0;
+  c.sync_offset = (Number($("cfg-global-offset").value) || 0) / 1000;
+  const curDevId = state.audio?.default_device_id || "default";
+  const curDevName = state.audio?.default_device_name || "Default";
+  c.device_offsets_ms = {
+    ...(c.device_offsets_ms || {}),
+    [curDevId]: { name: curDevName, offset_ms: Number($("cfg-device-offset").value) || 0 },
+  };
+  c.auto_remix_sync = $("cfg-auto-remix").checked;
+  c.enable_audio_beat_sync = $("cfg-beat-sync").checked;
+  c.enable_audio_fingerprint = $("cfg-fp").checked;
+  c.enable_whisper_align = $("cfg-whisper").checked;
+  c.enable_global_hotkeys = $("cfg-hotkeys").checked;
+
+  c.app_lang = $("cfg-app-lang").value;
+  c.enable_translation = $("cfg-en-trans").checked;
+  c.enable_romanization = $("cfg-en-rom").checked;
+  c.enable_llm_translation = $("cfg-en-llm").checked;
+  c.translate_lang = $("cfg-target-lang").value;
+  c.groq_api_key = $("cfg-groq-key").value.trim();
+  c.acoustid_api_key = $("cfg-acoustid-key").value.trim();
+  c.whisper_model_path = $("cfg-whisper-path").value.trim();
+
+  try {
+    state.capabilities = await invoke("update_config", { newConfig: c });
+    state.config = c;
+    applyI18n();
+    applyVisualConfig();
+    renderEngineCapabilities();
+    showToast(tr(lang(), "saved_toast"));
+    closeModal("modal-settings");
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+function renderPlaylistModal() {
+  const sel = $("pl-select");
+  const list = $("pl-tracks-list");
+  sel.innerHTML = "";
+  const pls = state.playlists.playlists || [];
+
+  if (pls.length === 0) {
+    $("pl-import-row").classList.remove("hidden");
+    list.innerHTML = `<div class="list-card-sub">${tr(lang(), "no_playlists")}</div>`;
+    return;
+  }
+
+  let activeId = state.playlists.active_playlist_id;
+  if (!pls.some((p) => p.id === activeId)) {
+    activeId = pls[0].id;
+    state.playlists.active_playlist_id = activeId;
+  }
+
+  pls.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.title} (${p.tracks.length})`;
+    if (p.id === activeId) opt.selected = true;
+    sel.appendChild(opt);
+  });
+
+  const activePl = pls.find((p) => p.id === activeId);
+  list.innerHTML = "";
+  (activePl?.tracks || []).forEach((trk, idx) => {
+    const card = document.createElement("div");
+    card.className = `list-card ${idx === state.playlists.active_index ? "active" : ""}`;
+    card.innerHTML = `
+      <div class="list-card-info">
+        <div class="list-card-title">${idx + 1}. ${trk.title}</div>
+        <div class="list-card-sub">${trk.artist || ""} ${trk.duration ? "• " + fmtTime(trk.duration) : ""}</div>
+      </div>
+      <button class="btn accent">${tr(lang(), "play_btn")}</button>
+    `;
+    card.querySelector("button").onclick = async () => {
+      try {
+        closeModal("modal-playlist");
+        showToast(trk.title);
+        const resolved = await invoke("playlist_select_track", { playlistId: activePl.id, trackIndex: idx });
+        state.playlists.active_playlist_id = activePl.id;
+        state.playlists.active_index = idx;
+        updatePlaylistPill();
+        playResolvedVideo(resolved);
+      } catch (e) {
+        showToast(String(e));
+      }
+    };
+    list.appendChild(card);
+  });
+}
+
+function renderWrongLyricsModal() {
+  const box = $("wrong-candidates-list");
+  box.innerHTML = "";
+  const cands = state.lyrics?.candidates || [];
+  if (cands.length === 0) {
+    box.innerHTML = `<div class="list-card-sub">${tr(lang(), "no_lyrics")}</div>`;
+    return;
+  }
+  cands.forEach((c, idx) => {
+    const diffStr = c.dur_diff != null ? `Δ${c.dur_diff.toFixed(1)}s` : "";
+    const pct = `${Math.round((c.confidence || 0) * 100)}%`;
+    const card = document.createElement("div");
+    card.className = "list-card";
+    card.innerHTML = `
+      <div class="list-card-info">
+        <div class="list-card-title">${c.title} — ${c.artist || "Unknown"}</div>
+        <div class="list-card-sub">${c.source} • ${pct} ${diffStr}</div>
+        <div class="list-card-preview">${(c.preview || "").replace(/</g, "&lt;")}</div>
+      </div>
+      <button class="btn accent">${tr(lang(), "pin_apply_btn")}</button>
+    `;
+    card.querySelector("button").onclick = async () => {
+      try {
+        await invoke("select_lyric_candidate", { candidateIndex: idx });
+        closeModal("modal-wrong");
+        showToast("Pinned");
+      } catch (e) {
+        showToast(String(e));
+      }
+    };
+    box.appendChild(card);
+  });
+}
+
+function showUpdateBanner(rel) {
+  state.pendingRelease = rel;
+  openModal("modal-settings");
+  // Switch to About tab
+  document.querySelectorAll("#settings-tabs .tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === "st-about");
+  });
+  document.querySelectorAll("#modal-settings .tab-pane").forEach((p) => {
+    p.classList.toggle("hidden", p.id !== "st-about");
+  });
+  $("update-status-box").classList.remove("hidden");
+  $("update-actions").classList.remove("hidden");
+  $("upd-title").textContent = `${tr(lang(), "update_available_title")}: ${rel.tag_name}`;
+  $("upd-notes").textContent = rel.notes || "";
+}
+
+// ============================================================================
+// Wire UI Interactions
+// ============================================================================
+
+function bindEvents() {
+  // Segmented Mode Buttons
+  document.querySelectorAll("#mode-segmented .seg-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const m = Number(btn.dataset.mode);
+      state.config.display_mode = m;
+      applyVisualConfig();
+      await invoke("update_config", { newConfig: state.config }).catch(() => {});
+    };
+  });
+
+  // Font Zoom - / + (both main top bar and pill mini hover controls)
+  const zoomFont = async (delta) => {
+    state.config.font_size = Math.max(13, Math.min(40, (state.config.font_size || 21) + delta));
+    applyVisualConfig();
+    await invoke("update_config", { newConfig: state.config }).catch(() => {});
+  };
+  $("btn-zoom-out").onclick = () => zoomFont(-2);
+  $("btn-zoom-in").onclick = () => zoomFont(2);
+  $("pill-zoom-out").onclick = () => zoomFont(-2);
+  $("pill-zoom-in").onclick = () => zoomFont(2);
+
+  // Settings, Lock/Ghost, Overflow Menu, Window Controls
+  $("btn-settings").onclick = () => openModal("modal-settings");
+  $("btn-wrong-lyrics").onclick = () => openModal("modal-wrong");
+  $("playlist-pill").onclick = () => openModal("modal-playlist");
+
+  $("btn-lock").onclick = () => {
+    const next = !state.ghostMode;
+    invoke("set_ghost_mode", { enabled: next });
+  };
+
+  const toggleOverflow = (ev) => {
+    ev.stopPropagation();
+    $("audio-popup").classList.add("hidden");
+    const m = $("overflow-menu");
+    const hidden = m.classList.toggle("hidden");
+    $("app-shell").classList.toggle("menu-open", !hidden);
+  };
+  $("btn-more").onclick = toggleOverflow;
+  $("pill-more").onclick = toggleOverflow;
+
+  $("btn-win-min").onclick = () => invoke("window_minimize");
+  $("pill-min").onclick = () => invoke("window_minimize");
+  $("btn-win-max").onclick = () => invoke("window_toggle_maximize");
+  $("pill-restore").onclick = () => invoke("set_dock_mode", { mode: "off" });
+  $("btn-win-close").onclick = () => invoke("window_close_app");
+  $("pill-close").onclick = () => invoke("window_close_app");
+
+  // Double-click in Pill mode expands back to normal window
+  $("lyric-stage").addEventListener("dblclick", () => {
+    if (state.config?.dock_mode !== "off") {
+      invoke("set_dock_mode", { mode: "off" });
+    }
+  });
+
+  // Overflow Menu Items
+  $("m-toggle-trans").onclick = async () => {
+    state.config.enable_translation = !state.config.enable_translation;
+    applyVisualConfig();
+    closeAllPopovers();
+    await invoke("update_config", { newConfig: state.config }).catch(() => {});
+  };
+  $("m-toggle-rom").onclick = async () => {
+    state.config.enable_romanization = !state.config.enable_romanization;
+    applyVisualConfig();
+    closeAllPopovers();
+    await invoke("update_config", { newConfig: state.config }).catch(() => {});
+  };
+  $("m-wrong-lyrics").onclick = () => openModal("modal-wrong");
+  $("m-listen-audio").onclick = async () => {
+    closeAllPopovers();
+    showToast(tr(lang(), "listening_audio"), 3500);
+    await invoke("reidentify_from_audio").catch(() => {});
+  };
+  $("m-open-search").onclick = () => openModal("modal-search");
+  $("m-open-playlist").onclick = () => openModal("modal-playlist");
+  $("m-debug-hud").onclick = () => {
+    closeAllPopovers();
+    toggleDebugHud();
+  };
+  $("m-hide-tray").onclick = () => {
+    closeAllPopovers();
+    invoke("window_hide_to_tray");
+  };
+
+  document.querySelectorAll("#overflow-menu [data-preset]").forEach((btn) => {
+    btn.onclick = async () => {
+      closeAllPopovers();
+      state.config = await invoke("apply_preset", { preset: btn.dataset.preset });
+      applyVisualConfig();
+    };
+  });
+  document.querySelectorAll("#overflow-menu [data-dock]").forEach((btn) => {
+    btn.onclick = async () => {
+      closeAllPopovers();
+      state.config = await invoke("set_dock_mode", { mode: btn.dataset.dock });
+      applyVisualConfig();
+    };
+  });
+
+  // Bottom Playback Controls (ALWAYS visible except Pill)
+  $("btn-play-pause").onclick = () => {
+    if (state.internalVideoActive) {
+      const v = $("video-player");
+      if (v.paused) v.play().catch(() => {});
+      else v.pause();
+    } else {
+      invoke("media_control", { action: "play_pause", value: null });
+    }
+  };
+  $("btn-prev").onclick = () => {
+    if (state.internalVideoActive) playNextPlaylistTrack(-1);
+    else invoke("media_control", { action: "prev", value: null });
+  };
+  $("btn-next").onclick = () => {
+    if (state.internalVideoActive) playNextPlaylistTrack(1);
+    else invoke("media_control", { action: "next", value: null });
+  };
+  $("btn-next-track").onclick = () => {
+    if (state.internalVideoActive) playNextPlaylistTrack(1);
+    else invoke("media_control", { action: "next", value: null });
+  };
+  const seekRelative = (delta) => {
+    if (state.internalVideoActive) {
+      const v = $("video-player");
+      v.currentTime = Math.max(0, (v.currentTime || 0) + delta);
+    } else {
+      invoke("media_control", { action: "seek_rel", value: delta });
+    }
+  };
+  $("btn-rew10").onclick = () => seekRelative(-10);
+  $("btn-fwd10").onclick = () => seekRelative(10);
+
+  // Interactive 2px Seek Bar
+  $("seek-bar").onclick = (ev) => {
+    if (!state.duration || state.duration <= 0) return;
+    const rect = $("seek-bar").getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const targetSec = frac * state.duration;
+    if (state.internalVideoActive) {
+      $("video-player").currentTime = targetSec;
+    } else {
+      invoke("media_control", { action: "seek_abs", value: targetSec });
+    }
+  };
+
+  // Audio Chip & Popup
+  $("btn-audio-chip").onclick = async (ev) => {
+    ev.stopPropagation();
+    $("overflow-menu").classList.add("hidden");
+    const pop = $("audio-popup");
+    const hidden = pop.classList.toggle("hidden");
+    $("app-shell").classList.toggle("menu-open", !hidden);
+    if (!hidden) {
+      const [a, b] = await invoke("get_audio_and_battery");
+      state.audio = a;
+      state.batteries = b;
+      renderAudioAndBattery();
+    }
+  };
+  $("vol-slider").oninput = (ev) => {
+    const val = Number(ev.target.value);
+    $("vol-slider-val").textContent = `${val}%`;
+    $("chip-vol").textContent = `${val}%`;
+    invoke("set_master_volume", { percent: val }).catch(() => {});
+  };
+  $("btn-mute-toggle").onclick = async () => {
+    const nextMute = !(state.audio?.muted);
+    await invoke("set_master_mute", { muted: nextMute }).catch(() => {});
+    const [a, b] = await invoke("get_audio_and_battery");
+    state.audio = a;
+    state.batteries = b;
+    renderAudioAndBattery();
+  };
+
+  // Click outside closes popovers
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest("#overflow-menu") && !ev.target.closest("#btn-more") && !ev.target.closest("#pill-more")) {
+      $("overflow-menu").classList.add("hidden");
+    }
+    if (!ev.target.closest("#audio-popup") && !ev.target.closest("#btn-audio-chip")) {
+      $("audio-popup").classList.add("hidden");
+    }
+    if ($("overflow-menu").classList.contains("hidden") && $("audio-popup").classList.contains("hidden")) {
+      $("app-shell").classList.remove("menu-open");
+    }
+  });
+
+  // Modal tabs & close buttons
+  document.querySelectorAll(".modal-close").forEach((btn) => {
+    btn.onclick = () => closeModal(btn.dataset.close);
+  });
+  document.querySelectorAll(".modal-tabs").forEach((bar) => {
+    bar.querySelectorAll(".tab-btn").forEach((tabBtn) => {
+      tabBtn.onclick = () => {
+        const modal = bar.closest(".modal-card");
+        bar.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        tabBtn.classList.add("active");
+        modal.querySelectorAll(".tab-pane").forEach((p) => {
+          p.classList.toggle("hidden", p.id !== tabBtn.dataset.tab);
+        });
+      };
+    });
+  });
+
+  // Settings form live range indicators + Save + Manual Tempo
+  $("cfg-font-size").oninput = (e) => ($("cfg-font-size-val").textContent = `${e.target.value}px`);
+  $("cfg-bg-opacity").oninput = (e) => ($("cfg-bg-opacity-val").textContent = `${e.target.value}%`);
+  $("cfg-manual-tempo").oninput = (e) => {
+    const t = Number(e.target.value) / 100;
+    $("cfg-manual-tempo-val").textContent = `${t.toFixed(2)}x`;
+    invoke("set_manual_tempo", { tempo: t }).catch(() => {});
+  };
+  $("btn-save-settings").onclick = saveSettingsFromForm;
+
+  // Updater buttons
+  $("btn-check-update").onclick = async () => {
+    const out = await invoke("check_update_now");
+    $("update-status-box").classList.remove("hidden");
+    if (out.status === "available" && out.release) {
+      state.pendingRelease = out.release;
+      $("upd-title").textContent = `${tr(lang(), "update_available_title")}: ${out.release.tag_name}`;
+      $("upd-notes").textContent = out.release.notes || "";
+      $("update-actions").classList.remove("hidden");
+    } else {
+      $("upd-title").textContent = tr(lang(), "up_to_date");
+      $("upd-notes").textContent = `${out.current_version} (${out.message})`;
+      $("update-actions").classList.add("hidden");
+    }
+  };
+  $("btn-update-now").onclick = async () => {
+    if (!state.pendingRelease) return;
+    showToast("Downloading update...");
+    try {
+      await invoke("install_update", { release: state.pendingRelease, restartNow: true });
+    } catch (e) {
+      showToast(String(e), 4000);
+    }
+  };
+  $("btn-update-exit").onclick = async () => {
+    if (!state.pendingRelease) return;
+    showToast("Staging update for exit...");
+    try {
+      await invoke("install_update", { release: state.pendingRelease, restartNow: false });
+      showToast("Update ready on exit");
+    } catch (e) {
+      showToast(String(e), 4000);
+    }
+  };
+
+  // Search / Video / Paste Modal actions
+  $("btn-do-search-lyrics").onclick = async () => {
+    const q = $("search-lyrics-input").value.trim();
+    if (!q) return;
+    const box = $("search-lyrics-results");
+    box.innerHTML = `<div class="list-card-sub">...</div>`;
+    const list = await invoke("search_lyrics_online", { query: q });
+    box.innerHTML = "";
+    list.forEach((c) => {
+      const card = document.createElement("div");
+      card.className = "list-card";
+      card.innerHTML = `
+        <div class="list-card-info">
+          <div class="list-card-title">${c.title} — ${c.artist || ""}</div>
+          <div class="list-card-sub">${c.source} • ${c.synced ? "Synced LRC" : "Plain"}</div>
+          <div class="list-card-preview">${(c.preview || "").replace(/</g, "&lt;")}</div>
+        </div>
+        <button class="btn accent">${tr(lang(), "pin_apply_btn")}</button>
+      `;
+      card.querySelector("button").onclick = async () => {
+        await invoke("apply_candidate_direct", { candidate: c });
+        closeModal("modal-search");
+      };
+      box.appendChild(card);
+    });
+  };
+
+  $("btn-do-play-video").onclick = async () => {
+    const q = $("search-video-input").value.trim();
+    if (!q) return;
+    $("video-resolve-status").textContent = "Resolving via yt-dlp...";
+    try {
+      const resolved = await invoke("resolve_video_query", { queryOrUrl: q });
+      $("video-resolve-status").textContent = "";
+      closeModal("modal-search");
+      playResolvedVideo(resolved);
+    } catch (e) {
+      $("video-resolve-status").textContent = String(e);
+    }
+  };
+
+  $("btn-apply-paste").onclick = async () => {
+    const raw = $("paste-lrc-text").value.trim();
+    const title = $("paste-title").value.trim();
+    if (!raw) return;
+    try {
+      await invoke("apply_manual_lyrics", { title, artist: "", rawLrc: raw });
+      closeModal("modal-search");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  // Playlist Modal actions (auto-hides import input once playlist is imported!)
+  $("btn-toggle-pl-import").onclick = () => {
+    $("pl-import-row").classList.toggle("hidden");
+  };
+  $("btn-do-pl-import").onclick = async () => {
+    const url = $("pl-url-input").value.trim();
+    if (!url) return;
+    showToast("Importing playlist...");
+    try {
+      state.playlists = await invoke("playlist_import", { url });
+      $("pl-url-input").value = "";
+      $("pl-import-row").classList.add("hidden"); // Auto-hide after import per user request!
+      updatePlaylistPill();
+      renderPlaylistModal();
+      showToast("Playlist imported");
+    } catch (e) {
+      showToast(String(e), 3500);
+    }
+  };
+  $("pl-select").onchange = (e) => {
+    state.playlists.active_playlist_id = e.target.value;
+    renderPlaylistModal();
+    updatePlaylistPill();
+  };
+  $("btn-pl-delete").onclick = async () => {
+    const id = $("pl-select").value;
+    if (!id) return;
+    state.playlists = await invoke("playlist_delete", { playlistId: id });
+    renderPlaylistModal();
+    updatePlaylistPill();
+  };
+
+  $("btn-wrong-listen").onclick = async () => {
+    closeModal("modal-wrong");
+    showToast(tr(lang(), "listening_audio"), 3500);
+    await invoke("reidentify_from_audio").catch(() => {});
+  };
+
+  // Keyboard shortcuts local to overlay window (Ctrl+Shift+D Debug HUD, Esc closes modals)
+  window.addEventListener("keydown", (ev) => {
+    if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyD") {
+      ev.preventDefault();
+      toggleDebugHud();
+    } else if (ev.key === "Escape") {
+      closeAllPopovers();
+      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+    }
+  });
+
+  // Persist window geometry quietly after drag/resize finishes
+  let geomTimer = null;
+  const saveGeomDebounced = () => {
+    clearTimeout(geomTimer);
+    geomTimer = setTimeout(() => invoke("window_save_geometry").catch(() => {}), 500);
+  };
+  window.addEventListener("resize", saveGeomDebounced);
+  window.addEventListener("mouseup", saveGeomDebounced);
+}
+
+function toggleDebugHud() {
+  state.debugHud = !state.debugHud;
+  $("debug-hud").classList.toggle("hidden", !state.debugHud);
+  invoke("set_debug_hud", { enabled: state.debugHud }).catch(() => {});
+}
+
+// ============================================================================
+// Tauri Event Subscriptions
+// ============================================================================
+
+async function subscribeBackendEvents() {
+  await listen("sync-tick", ({ payload: t }) => {
+    state.position = t.position;
+    state.duration = t.duration;
+    state.isPlaying = t.is_playing;
+    state.lineProgress = t.line_progress;
+    state.wordIdx = t.word_idx;
+    state.breakHold = t.break_hold;
+
+    // Play/Pause icon
+    $("icon-play").classList.toggle("hidden", t.is_playing);
+    $("icon-pause").classList.toggle("hidden", !t.is_playing);
+
+    // Time & 2px Seek Bar
+    $("time-display").textContent = `${fmtTime(t.position)} / ${fmtTime(t.duration)}`;
+    const pct = t.duration > 0 ? Math.min(100, Math.max(0, (t.position / t.duration) * 100)) : 0;
+    $("seek-fill").style.width = `${pct.toFixed(2)}%`;
+
+    // Remix / Break badge
+    const rb = $("remix-badge");
+    if (t.mode_badge) {
+      rb.textContent = t.mode_badge;
+      rb.classList.remove("hidden");
+    } else {
+      rb.classList.add("hidden");
+    }
+
+    // Smooth 60fps Lyric Transition & Karaoke Highlight
+    updateLyricWindow(t.line_idx, t.break_hold);
+    updateKaraokeVisual(t.line_idx, t.line_progress, t.word_idx);
+
+    // Optional Sync Debug HUD
+    if (state.debugHud && t.debug) {
+      const d = t.debug;
+      const bpmTxt = t.bpm ? `${t.bpm.toFixed(1)} BPM` : "--";
+      $("debug-hud").textContent =
+        `GSMTC Raw : ${d.raw_gsmtc_pos.toFixed(3)}s (age ${Math.round(d.last_updated_age_ms)}ms)\n` +
+        `Comp/Local: ${d.compensated_pos.toFixed(3)}s / ${d.local_clock_pos.toFixed(3)}s (drift ${d.drift_ms.toFixed(1)}ms)\n` +
+        `LRC / Rate: ${t.lrc_time.toFixed(3)}s | ${d.playback_rate.toFixed(2)}x (slew ${d.slew_rate.toFixed(2)}x)\n` +
+        `Offsets   : total ${d.total_offset_ms}ms (LA:${d.lookahead_ms} Dev:${d.device_offset_ms} Trk:${d.track_offset_ms})\n` +
+        `WASAPI DSP: ${t.dsp_state} | ${bpmTxt} | ${t.mode_badge || "Original"}`;
+    }
+  });
+
+  await listen("track-changed", ({ payload }) => {
+    state.track = payload;
+    if (!payload.is_internal) {
+      state.internalVideoActive = false;
+    }
+    state.lyrics = null;
+    state.translation = null;
+    clearLyricViewport();
+    updateTrackHeader();
+    updateWrongButtonVisibility();
+    updateLyricWindow(-1, false);
+  });
+
+  await listen("lyrics-updated", ({ payload }) => {
+    state.lyrics = payload;
+    clearLyricViewport();
+    updateWrongButtonVisibility();
+    updateLyricWindow(-1, false);
+  });
+
+  await listen("translation-updated", ({ payload }) => {
+    state.translation = payload;
+    refreshTranslationBindings();
+  });
+
+  await listen("config-updated", ({ payload }) => {
+    state.config = payload;
+    applyI18n();
+    applyVisualConfig();
+  });
+
+  await listen("ghost-changed", ({ payload }) => {
+    state.ghostMode = !!payload;
+    $("btn-lock").classList.toggle("active", state.ghostMode);
+    if (state.ghostMode) {
+      showToast(tr(lang(), "ghost_active_hint"), 2600);
+    }
+  });
+
+  await listen("offset-toast", ({ payload }) => {
+    const sign = payload > 0 ? "+" : "";
+    showToast(`Sync Offset: ${sign}${payload} ms`);
+  });
+
+  await listen("audio-battery-updated", ({ payload }) => {
+    if (Array.isArray(payload) && payload.length === 2) {
+      state.audio = payload[0];
+      state.batteries = payload[1];
+      renderAudioAndBattery();
+    }
+  });
+
+  await listen("open-modal", ({ payload }) => {
+    if (payload === "settings") openModal("modal-settings");
+    if (payload === "search") openModal("modal-search");
+    if (payload === "playlist") openModal("modal-playlist");
+  });
+
+  await listen("update-available", ({ payload }) => {
+    if (payload) showUpdateBanner(payload);
+  });
+
+  await listen("trigger-update-check", () => {
+    openModal("modal-settings");
+    $("btn-check-update").click();
+  });
+}
+
+// ============================================================================
+// Bootstrap
+// ============================================================================
+
+async function init() {
+  bindEvents();
+  initVideoEvents();
+  await subscribeBackendEvents();
+
+  const boot = await invoke("get_bootstrap_state");
+  state.config = boot.config;
+  state.playlists = boot.playlists;
+  state.capabilities = boot.capabilities;
+  state.audio = boot.audio;
+  state.batteries = boot.batteries;
+  state.track = boot.current_track;
+  state.lyrics = boot.current_lyrics;
+  state.translation = boot.current_translation;
+  state.ghostMode = boot.ghost_mode;
+  state.debugHud = boot.debug_hud;
+
+  applyI18n();
+  applyVisualConfig();
+  updateTrackHeader();
+  updatePlaylistPill();
+  updateWrongButtonVisibility();
+  renderAudioAndBattery();
+  updateLyricWindow(-1, false);
+}
+
+init().catch((err) => console.error("LyricOverlay init error:", err));
+

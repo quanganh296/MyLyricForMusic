@@ -1,1 +1,0 @@
-# LyricOverLayPrivate modules package

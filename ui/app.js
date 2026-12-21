@@ -20,12 +20,18 @@ const state = {
   debugHud: false,
   isPlaying: false,
   position: 0,
+  lrcTime: 0,
   duration: 0,
+  playbackRate: 1.0,
+  tempoScale: 1.0,
   activeLineIdx: -2,
+  lineStartSec: 0,
+  lineSpanSec: 3.0,
   wordIdx: -1,
   lineProgress: 0,
   breakHold: false,
   pendingRelease: null,
+  mandatoryUpdateActive: false,
   hlsInstance: null,
   internalVideoActive: false,
   mirrorVideoActive: false,
@@ -112,8 +118,9 @@ function applyVisualConfig() {
   $("mb-trans").textContent = cfg.enable_translation ? "ON" : "OFF";
   $("mb-rom").textContent = cfg.enable_romanization ? "ON" : "OFF";
 
-  // Refresh translation / romanization text visibility on active rendered lines
+  // Refresh translation / romanization text visibility & active Karaoke mode immediately!
   refreshTranslationBindings();
+  updateKaraokeVisual(state.activeLineIdx, state.lineProgress, state.wordIdx, state.lrcTime);
 }
 
 // ============================================================================
@@ -179,7 +186,49 @@ function refreshTranslationBindings() {
   }
 }
 
-function updateKaraokeVisual(activeIdx, lineProgress, wordIdx) {
+function splitKaraokeTokens(text) {
+  const s = String(text || "");
+  if (!s) return [];
+  // Detect CJK / Japanese / Korean / Thai dense scripts -> split cleanly by 1-2 characters or spaces
+  const hasDense = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]/.test(s);
+  if (hasDense) {
+    const tokens = [];
+    let buf = "";
+    for (const ch of s) {
+      if (/\s/.test(ch)) {
+        if (buf) {
+          tokens.push(buf + ch);
+          buf = "";
+        } else if (tokens.length > 0) {
+          tokens[tokens.length - 1] += ch;
+        }
+      } else if (/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]/.test(ch)) {
+        if (buf) {
+          tokens.push(buf);
+          buf = "";
+        }
+        tokens.push(ch);
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf) tokens.push(buf);
+    return tokens;
+  }
+  // Latin / Vietnamese / English: preserve words with their trailing space so wrapping stays natural
+  const matches = s.match(/\S+\s*/g);
+  return matches && matches.length > 0 ? matches : [s];
+}
+
+function tokenWeight(tok) {
+  const clean = tok.trim();
+  if (!clean) return 0.35;
+  const isCjk = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/.test(clean);
+  if (isCjk) return Math.max(1.2, clean.length * 1.45);
+  return Math.max(1.0, clean.length * 0.72 + 0.55);
+}
+
+function updateKaraokeVisual(activeIdx, lineProgress, wordIdx, lrcTime) {
   const cfg = state.config;
   if (!cfg || !state.lyrics || activeIdx < 0) return;
   const el = renderedLineEls.get(activeIdx);
@@ -191,39 +240,70 @@ function updateKaraokeVisual(activeIdx, lineProgress, wordIdx) {
   if (!line) return;
 
   if (cfg.display_mode !== 3) {
-    // Non-karaoke mode: crisp plain text
-    if (mainEl.classList.contains("karaoke-gradient") || mainEl.dataset.wordRendered === "1") {
-      mainEl.classList.remove("karaoke-gradient");
-      mainEl.dataset.wordRendered = "0";
+    // Non-karaoke mode: restore clean solid plain text immediately
+    if (mainEl.dataset.karaokeRendered === "1") {
+      mainEl.dataset.karaokeRendered = "0";
       mainEl.textContent = line.text;
     }
     return;
   }
 
-  // Karaoke Mode: word-level timestamps when available, else calm smooth line gradient sweep
-  if (Array.isArray(line.words) && line.words.length > 0) {
-    mainEl.classList.remove("karaoke-gradient");
-    if (mainEl.dataset.wordRendered !== "1") {
-      mainEl.innerHTML = "";
-      line.words.forEach((w, wi) => {
-        const sp = document.createElement("span");
-        sp.className = "k-word";
-        sp.textContent = w.text;
-        sp.dataset.wi = String(wi);
-        mainEl.appendChild(sp);
-      });
-      mainEl.dataset.wordRendered = "1";
-    }
-    mainEl.querySelectorAll(".k-word").forEach((sp, wi) => {
-      sp.classList.toggle("sung", wi <= wordIdx);
+  const hasWordTs = Array.isArray(line.words) && line.words.length > 0;
+  const span = Math.max(0.35, Number.isFinite(state.lineSpanSec) ? state.lineSpanSec : 3.0);
+  const startT = Number.isFinite(state.lineStartSec) ? state.lineStartSec : line.time || 0;
+  const nowT = Number.isFinite(lrcTime) ? lrcTime : startT + lineProgress * span;
+
+  // Build per-token spans once per active line
+  if (mainEl.dataset.karaokeRendered !== "1") {
+    mainEl.innerHTML = "";
+    const toks = hasWordTs ? line.words.map((w) => w.text) : splitKaraokeTokens(line.text);
+    const weights = toks.map(tokenWeight);
+    const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+    let cum = 0;
+
+    toks.forEach((tokText, i) => {
+      const sp = document.createElement("span");
+      sp.className = "k-tok";
+      sp.textContent = tokText;
+      sp.dataset.w0 = String(cum / totalW);
+      cum += weights[i];
+      sp.dataset.w1 = String(cum / totalW);
+      sp.style.setProperty("--w-pct", "0%");
+      mainEl.appendChild(sp);
+    });
+    mainEl.dataset.karaokeRendered = "1";
+    mainEl.dataset.totalWeight = String(totalW);
+  }
+
+  const spans = mainEl.querySelectorAll(".k-tok");
+  if (hasWordTs) {
+    // Exact Enhanced LRC word-by-word continuous left-to-right sweep!
+    spans.forEach((sp, i) => {
+      const wStart = line.words[i].time;
+      const wEnd = i + 1 < line.words.length ? line.words[i + 1].time : startT + span;
+      const wDur = Math.max(0.08, wEnd - wStart);
+      const pct = Math.max(0, Math.min(1, (nowT - wStart) / wDur)) * 100;
+      sp.style.setProperty("--w-pct", `${pct.toFixed(1)}%`);
     });
   } else {
-    if (mainEl.dataset.wordRendered === "1") {
-      mainEl.dataset.wordRendered = "0";
-      mainEl.textContent = line.text;
-    }
-    mainEl.classList.add("karaoke-gradient");
-    mainEl.style.setProperty("--k-pct", `${(lineProgress * 100).toFixed(1)}%`);
+    // Musical singing-speed sweep: caps overly long silent pauses before the next verse
+    // so the light sweeps left-to-right at the true vocal speed!
+    const totalW = Number(mainEl.dataset.totalWeight) || 12;
+    const speedFactor = Math.max(0.65, (state.playbackRate || 1.0) * (state.tempoScale || 1.0));
+    const naturalSingSec = Math.max(1.25, Math.min(5.8, (totalW * 0.14) / speedFactor));
+    const singSpan =
+      span <= 6.2
+        ? Math.max(0.45, span * 0.92)
+        : Math.min(span * 0.90, Math.max(naturalSingSec, 3.0));
+    const elapsed = Math.max(0, nowT - startT);
+    const effProg = Math.max(0, Math.min(1, elapsed / singSpan));
+
+    spans.forEach((sp) => {
+      const w0 = Number(sp.dataset.w0) || 0;
+      const w1 = Number(sp.dataset.w1) || 1;
+      const pct = Math.max(0, Math.min(1, (effProg - w0) / Math.max(0.001, w1 - w0))) * 100;
+      sp.style.setProperty("--w-pct", `${pct.toFixed(1)}%`);
+    });
   }
 }
 
@@ -263,13 +343,12 @@ function updateLyricWindow(newIdx, breakHold) {
   const prevActive = state.activeLineIdx;
   state.activeLineIdx = newIdx;
 
-  // Reset karaoke styles on previous active line cleanly
+  // Reset karaoke spans on previous active line cleanly
   if (prevActive >= 0 && renderedLineEls.has(prevActive)) {
     const prevEl = renderedLineEls.get(prevActive);
     const pm = prevEl.querySelector(".line-main");
-    if (pm && (pm.classList.contains("karaoke-gradient") || pm.dataset.wordRendered === "1")) {
-      pm.classList.remove("karaoke-gradient");
-      pm.dataset.wordRendered = "0";
+    if (pm && pm.dataset.karaokeRendered === "1") {
+      pm.dataset.karaokeRendered = "0";
       pm.textContent = lyr.lines[prevActive]?.text || "";
     }
   }
@@ -853,20 +932,20 @@ function renderWrongLyricsModal() {
   });
 }
 
-function showUpdateBanner(rel) {
+function showMandatoryUpdateModal(rel) {
+  if (!rel) return;
   state.pendingRelease = rel;
-  openModal("modal-settings");
-  // Switch to About tab
-  document.querySelectorAll("#settings-tabs .tab-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === "st-about");
-  });
-  document.querySelectorAll("#modal-settings .tab-pane").forEach((p) => {
-    p.classList.toggle("hidden", p.id !== "st-about");
-  });
-  $("update-status-box").classList.remove("hidden");
-  $("update-actions").classList.remove("hidden");
-  $("upd-title").textContent = `${tr(lang(), "update_available_title")}: ${rel.tag_name}`;
-  $("upd-notes").textContent = rel.notes || "";
+  state.mandatoryUpdateActive = true;
+  closeAllPopovers();
+  stopVideoElement();
+  // Hide all non-mandatory modals
+  document.querySelectorAll(".modal-backdrop:not(#modal-mandatory-update)").forEach((m) =>
+    m.classList.add("hidden")
+  );
+  $("mandatory-ver-badge").textContent = rel.tag_name || "New";
+  $("mandatory-update-notes").textContent = rel.notes || "";
+  $("mandatory-update-status").textContent = "";
+  $("modal-mandatory-update").classList.remove("hidden");
 }
 
 // ============================================================================
@@ -1217,14 +1296,32 @@ function bindEvents() {
     await invoke("reidentify_from_audio").catch(() => {});
   };
 
-  // Keyboard shortcuts local to overlay window (Ctrl+Shift+D Debug HUD, Esc closes modals)
+  // Mandatory Forced Update Modal Buttons
+  $("btn-force-exit").onclick = () => invoke("window_close_app");
+  $("btn-force-update-now").onclick = async () => {
+    if (!state.pendingRelease) return;
+    const btn = $("btn-force-update-now");
+    btn.disabled = true;
+    $("mandatory-update-status").textContent = tr(lang(), "mandatory_downloading");
+    try {
+      await invoke("install_update", { release: state.pendingRelease, restartNow: true });
+    } catch (e) {
+      btn.disabled = false;
+      $("mandatory-update-status").textContent = String(e);
+    }
+  };
+
+  // Keyboard shortcuts local to overlay window (Ctrl+Shift+D Debug HUD, Esc closes non-mandatory modals)
   window.addEventListener("keydown", (ev) => {
+    if (state.mandatoryUpdateActive) return;
     if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyD") {
       ev.preventDefault();
       toggleDebugHud();
     } else if (ev.key === "Escape") {
       closeAllPopovers();
-      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+      document.querySelectorAll(".modal-backdrop:not(#modal-mandatory-update)").forEach((m) =>
+        m.classList.add("hidden")
+      );
     }
   });
 
@@ -1250,9 +1347,15 @@ function toggleDebugHud() {
 
 async function subscribeBackendEvents() {
   await listen("sync-tick", ({ payload: t }) => {
+    if (state.mandatoryUpdateActive) return;
     state.position = t.position;
+    state.lrcTime = t.lrc_time;
     state.duration = t.duration;
     state.isPlaying = t.is_playing;
+    state.playbackRate = t.playback_rate || 1.0;
+    state.tempoScale = t.tempo_scale || 1.0;
+    state.lineStartSec = t.line_start_sec || 0;
+    state.lineSpanSec = t.line_span_sec || 3.0;
     state.lineProgress = t.line_progress;
     state.wordIdx = t.word_idx;
     state.breakHold = t.break_hold;
@@ -1314,9 +1417,9 @@ async function subscribeBackendEvents() {
       }
     }
 
-    // Smooth 60fps Lyric Transition & Karaoke Highlight
+    // Smooth 60fps Lyric Transition & Karaoke Left-to-Right Highlight
     updateLyricWindow(t.line_idx, t.break_hold);
-    updateKaraokeVisual(t.line_idx, t.line_progress, t.word_idx);
+    updateKaraokeVisual(t.line_idx, t.line_progress, t.word_idx, t.lrc_time);
 
     // Optional Sync Debug HUD
     if (state.debugHud && t.debug) {
@@ -1402,8 +1505,12 @@ async function subscribeBackendEvents() {
     if (payload === "playlist") openModal("modal-playlist");
   });
 
+  await listen("mandatory-update-required", ({ payload }) => {
+    if (payload) showMandatoryUpdateModal(payload);
+  });
+
   await listen("update-available", ({ payload }) => {
-    if (payload) showUpdateBanner(payload);
+    if (payload) showMandatoryUpdateModal(payload);
   });
 
   await listen("trigger-update-check", () => {
@@ -1441,6 +1548,9 @@ async function init() {
   updateWrongButtonVisibility();
   renderAudioAndBattery();
   updateLyricWindow(-1, false);
+  if (boot.mandatory_update) {
+    showMandatoryUpdateModal(boot.mandatory_update);
+  }
 }
 
 init().catch((err) => console.error("LyricOverlay init error:", err));

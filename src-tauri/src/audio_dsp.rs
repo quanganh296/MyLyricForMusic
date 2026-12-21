@@ -439,15 +439,17 @@ impl RemixSyncEngine {
         }
 
         if self.version_kind == "original" {
-            // Even when title didn't say "Speed Up"/"Slowed", auto-detect clear tempo-shifted uploads
-            // (ratio clearly outside 0.92..1.08), otherwise strictly keep 1.00x for original songs!
-            if track_duration > 45.0 && lrc_duration > 45.0 {
+            // Do NOT misclassify cut-intro / shortened album edits (long LRC intro >= 22s or explicit intro shift)
+            // as speed-ups! Keep true 1.00x song speed and let offset / Whisper vocal anchors align the start!
+            let is_cut_intro_edit = intro_offset.abs() >= 4.0
+                || lines.first().map(|l| l.time >= 22.0).unwrap_or(false);
+            if !is_cut_intro_edit && track_duration > 45.0 && lrc_duration > 45.0 {
                 let ratio = lrc_duration / track_duration;
-                if (1.09..=1.35).contains(&ratio) {
+                if (1.10..=1.34).contains(&ratio) {
                     self.version_kind = "speed_up".to_string();
                     self.tempo_scale = ratio;
                     return;
-                } else if (0.76..=0.91).contains(&ratio) {
+                } else if (0.76..=0.90).contains(&ratio) {
                     self.version_kind = "slowed".to_string();
                     self.tempo_scale = ratio;
                     return;
@@ -502,8 +504,9 @@ impl RemixSyncEngine {
             let mut offsets: Vec<f64> = anchors.iter().map(|&(m, l)| l - m).collect();
             offsets.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = offsets[offsets.len() / 2];
-            if med.abs() <= 25.0 {
+            if med.abs() <= 75.0 {
                 self.intro_offset = med;
+                self.dynamic_break_offset = 0.0;
             }
             return;
         }
@@ -548,8 +551,9 @@ impl RemixSyncEngine {
             .collect();
         offsets.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med_off = offsets[offsets.len() / 2];
-        if med_off.abs() <= 25.0 {
+        if med_off.abs() <= 75.0 {
             self.intro_offset = med_off;
+            self.dynamic_break_offset = 0.0;
         }
     }
 

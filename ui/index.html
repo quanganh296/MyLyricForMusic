@@ -455,6 +455,29 @@
     </div>
   </div>
 
+  <!-- Mandatory Forced Update Modal (non-dismissible when a newer GitHub Release exists!) -->
+  <div class="modal-backdrop mandatory-backdrop hidden" id="modal-mandatory-update">
+    <div class="modal-card" style="max-width:460px">
+      <div class="modal-header">
+        <h3 data-i18n="mandatory_update_title">Yêu cầu cập nhật phiên bản mới</h3>
+        <span class="mandatory-badge" id="mandatory-ver-badge">v1.0.3</span>
+      </div>
+      <div class="modal-body">
+        <div class="list-card-sub" id="mandatory-update-desc" data-i18n="mandatory_update_desc">
+          Phiên bản hiện tại đã cũ. Ứng dụng đã tạm dừng và yêu cầu cập nhật lên bản mới nhất trên GitHub để tiếp tục sử dụng.
+        </div>
+        <div class="list-card" style="max-height:180px;overflow-y:auto;align-items:flex-start">
+          <div class="list-card-preview" id="mandatory-update-notes" style="margin-top:0"></div>
+        </div>
+        <div class="list-card-sub" id="mandatory-update-status" style="color:var(--color-accent)"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-force-exit" data-i18n="mandatory_exit_btn">Thoát ứng dụng</button>
+        <button class="btn accent" id="btn-force-update-now" data-i18n="update_now_btn">Cập nhật & Khởi động lại</button>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="app.js"></script>
 </body>
 </html>

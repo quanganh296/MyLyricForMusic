@@ -1,5 +1,15 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.3
+- **Sửa triệt để chế độ Karaoke (chạy sáng mượt từ trái qua phải theo nhịp hát):**
+  - Khắc phục xung đột CSS `.has-subtitles` khiến chữ Karaoke bị phủ trắng toàn dòng khi bài hát có phụ đề dịch, đồng thời cập nhật ngay hiệu ứng Karaoke tức thì khi chuyển từ `Lyric` / `Video` sang `Karaoke` giữa bài.
+  - Nâng cấp tô Karaoke 60 FPS liên tục từng từ/âm tiết từ trái qua phải (`.k-tok`) theo đúng tốc độ hát (`playback_rate` × `tempo_scale`), tự cắt đuôi lặng khi khoảng trống giữa các câu dài và chạy mượt cả trên câu dài xuống 2 dòng.
+- **Sửa triệt để lệch thời gian & tốc độ bài hát cắt intro / khác thời lượng (như `Cry for me - Michita ft 愛海`):**
+  - Không còn loại bỏ bản LRC có timestamp thật của bản album dài hơn để rơi về bản `Plain` giả lập (4.2 giây/câu); tự động giữ LRC đồng bộ thật với tốc độ chuẩn `1.00x`, ước lượng bù đoạn intro bị cắt và cho phép Whisper căn khóa chính xác tới ±0.1s trong phạm vi tới 75 giây.
+- **Bắt buộc cập nhật tự động khi có bản GitHub Release mới:**
+  - Tự kiểm tra bản phát hành mới ngay sau khi mở app và mỗi 3 phút bằng `ETag` (`304 Not Modified`, không tốn giới hạn API).
+  - Khi phát hiện bản mới, các phiên bản cũ đang chạy sẽ tự động dừng chế độ lời, tắt Ghost Mode / thoát chế độ Pill thu gọn, bật lên màn hình **Bắt buộc cập nhật phiên bản mới** (không thể bỏ qua) hỗ trợ tải tự động, xác thực `SHA-256`, thay file an toàn và khởi động lại ngay vào bản mới.
+
 ## v1.0.2
 - **Sửa triệt để lỗi kẹt `Break Hold` / `... (Nhạc dạo đầu) ...` trên nhạc Ballad & Acoustic:**
   - Nâng cấp bộ nhận diện giọng hát WASAPI (VAD) thích ứng theo mức âm lượng (`vocal_rms > 0.0042` kết hợp tỷ lệ formant giọng/bass) giúp nhả `Break Hold` ngay khi ca sĩ vào câu đầu ở các bài ballad dịu nhẹ, đồng thời vẫn giữ chính xác `BEAT-ONLY` trên nhạc Remix / EDM / kick nặng.

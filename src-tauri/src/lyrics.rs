@@ -1427,6 +1427,21 @@ impl LyricsProvider {
             }
 
             let cand_is_rmx = REMIX_HINT_RE.is_match(&best.title) || SPEED_UP_RE.is_match(&best.title);
+            // If a full album synced LRC (with a long intro >= 24s) matched a shortened YouTube edit
+            // (e.g. Cry For Me 303s album vs 215s YouTube edit where intro was cut), estimate initial positive
+            // cut-intro shift so lyrics start right near the singer's entrance while Whisper fine-tunes to ±0.1s!
+            let mut auto_intro_shift = 0.0;
+            if best.has_real_timestamps
+                && duration > 30.0
+                && best.source_duration > duration + 18.0
+                && !parsed.is_tempo_variant()
+            {
+                let t_first = best.lines.first().map(|l| l.time).unwrap_or(0.0);
+                if t_first >= 24.0 {
+                    let dur_excess = (best.source_duration - duration).max(0.0);
+                    auto_intro_shift = (t_first - 14.5).clamp(0.0, dur_excess.min(t_first - 6.0));
+                }
+            }
             let res = LyricsResult {
                 title: best.title.clone(),
                 artist: best.artist.clone(),
@@ -1438,7 +1453,7 @@ impl LyricsProvider {
                 confidence: best.confidence,
                 source_duration: best.source_duration,
                 track_duration: duration,
-                sync_offset: 0.0,
+                sync_offset: auto_intro_shift,
                 version_kind: parsed.version_kind.clone(),
                 explicit_tempo_scale: parsed.explicit_tempo_scale,
                 remix_matched_original: parsed.is_tempo_variant() && !cand_is_rmx,
@@ -1648,10 +1663,6 @@ impl LyricsProvider {
             return;
         }
         let item_dur = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let (dur_ok, dur_delta) = score_candidate_duration(item_dur, duration, parsed.is_mv, parsed.is_tempo_variant());
-        if !dur_ok {
-            return;
-        }
         let (art_ok, has_exp, art_hits) = artist_matches(parsed, &res_a);
         if has_exp && !art_ok && t_sim < 84.0 {
             return;
@@ -1671,16 +1682,41 @@ impl LyricsProvider {
         if lines.len() < 4 || !Self::is_script_compatible(req_title, &lines, art_ok) {
             return;
         }
-        let (ts_ok, ts_delta) = if has_real {
+
+        let (mut dur_ok, mut dur_delta) =
+            score_candidate_duration(item_dur, duration, parsed.is_mv, parsed.is_tempo_variant());
+        let (mut ts_ok, mut ts_delta) = if has_real {
             validate_lrc_last_timestamp(&lines, duration, parsed.is_tempo_variant())
         } else {
             (true, 0.0)
         };
-        if !ts_ok {
+
+        // Cut-intro / shortened YouTube edit rescue:
+        // Never discard a REAL synced LRC of the EXACT song & artist (e.g. 5:03 album version vs 3:35 YT edit)
+        // in favor of fake evenly-spaced Plain lyrics!
+        let mut cut_intro_rescued = false;
+        if has_real && art_ok && t_sim >= 80.0 && duration > 30.0 && item_dur > duration + 12.0 && item_dur <= duration * 1.85 {
+            let t_first = lines.first().map(|l| l.time).unwrap_or(0.0);
+            let t_last = lines.last().map(|l| l.time).unwrap_or(0.0);
+            let sung_span = (t_last - t_first).max(0.0);
+            if t_first >= 18.0 || sung_span <= duration + 45.0 {
+                dur_ok = true;
+                dur_delta = 60.0;
+                ts_ok = true;
+                ts_delta = 30.0;
+                cut_intro_rescued = true;
+            }
+        }
+        if !dur_ok || !ts_ok {
             return;
         }
 
-        let conf = compute_candidate_confidence(parsed, &res_t, &res_a, item_dur, duration, has_real, art_ok, has_exp, ts_ok);
+        let mut conf = compute_candidate_confidence(
+            parsed, &res_t, &res_a, item_dur, duration, has_real, art_ok, has_exp, ts_ok,
+        );
+        if cut_intro_rescued {
+            conf = conf.max(0.76);
+        }
         let dur_diff = if duration > 30.0 && item_dur > 30.0 {
             Some(((item_dur - duration) * 10.0).round() / 10.0)
         } else {
@@ -1756,12 +1792,13 @@ impl LyricsProvider {
                     .map(|a| a.iter().filter_map(|x| x.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>().join(", "))
                     .unwrap_or_default();
                 let item_dur = song.get("dt").or_else(|| song.get("duration")).and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-                let (dur_ok, dur_delta) = score_candidate_duration(item_dur, duration, parsed.is_mv, parsed.is_tempo_variant());
-                if !dur_ok {
-                    continue;
-                }
                 let (art_ok, has_exp, art_hits) = artist_matches(parsed, &artists);
                 if has_exp && !art_ok && t_sim < 84.0 {
+                    continue;
+                }
+                let (mut dur_ok, mut dur_delta) = score_candidate_duration(item_dur, duration, parsed.is_mv, parsed.is_tempo_variant());
+                let allow_cut_edit = art_ok && t_sim >= 80.0 && duration > 30.0 && item_dur > duration + 12.0 && item_dur <= duration * 1.85;
+                if !dur_ok && !allow_cut_edit {
                     continue;
                 }
                 let l_url = format!("https://music.163.com/api/song/lyric?os=pc&id={sid}&lv=-1&kv=-1&tv=-1");
@@ -1778,11 +1815,26 @@ impl LyricsProvider {
                 if lines.len() < 5 || !Self::is_script_compatible(req_title, &lines, art_ok) {
                     continue;
                 }
-                let (ts_ok, ts_delta) = validate_lrc_last_timestamp(&lines, duration, parsed.is_tempo_variant());
-                if !ts_ok {
+                let (mut ts_ok, mut ts_delta) = validate_lrc_last_timestamp(&lines, duration, parsed.is_tempo_variant());
+                let mut cut_rescued = false;
+                if has_real && allow_cut_edit && (!dur_ok || !ts_ok) {
+                    let t_first = lines.first().map(|l| l.time).unwrap_or(0.0);
+                    let t_last = lines.last().map(|l| l.time).unwrap_or(0.0);
+                    if t_first >= 18.0 || (t_last - t_first) <= duration + 45.0 {
+                        dur_ok = true;
+                        dur_delta = 60.0;
+                        ts_ok = true;
+                        ts_delta = 30.0;
+                        cut_rescued = true;
+                    }
+                }
+                if !dur_ok || !ts_ok {
                     continue;
                 }
-                let conf = compute_candidate_confidence(parsed, &sname, &artists, item_dur, duration, has_real, art_ok, has_exp, ts_ok);
+                let mut conf = compute_candidate_confidence(parsed, &sname, &artists, item_dur, duration, has_real, art_ok, has_exp, ts_ok);
+                if cut_rescued {
+                    conf = conf.max(0.76);
+                }
                 let dur_diff = if duration > 30.0 && item_dur > 30.0 {
                     Some(((item_dur - duration) * 10.0).round() / 10.0)
                 } else {

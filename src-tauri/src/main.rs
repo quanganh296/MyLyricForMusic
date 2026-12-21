@@ -68,7 +68,9 @@ pub struct SyncTickPayload {
     pub duration: f64,
     pub is_playing: bool,
     pub playback_rate: f64,
+    pub tempo_scale: f64,
     pub line_idx: i32,
+    pub line_start_sec: f64,
     pub line_progress: f64,
     pub line_span_sec: f64,
     pub word_idx: i32,
@@ -124,6 +126,7 @@ pub struct BootstrapState {
     pub current_track: Option<TrackChangedPayload>,
     pub current_lyrics: Option<LyricsResult>,
     pub current_translation: Option<TranslationBundle>,
+    pub mandatory_update: Option<ReleaseInfo>,
     pub ghost_mode: bool,
     pub debug_hud: bool,
 }
@@ -156,6 +159,8 @@ pub struct AppState {
     pub hidden_by_fullscreen: Arc<AtomicBool>,
     pub saved_normal_rect: Arc<Mutex<Option<RectGeom>>>,
     pub pending_update_path: Arc<Mutex<Option<PathBuf>>>,
+    pub mandatory_update: Arc<Mutex<Option<ReleaseInfo>>>,
+    pub update_required: Arc<AtomicBool>,
     pub media_cmd_tx: mpsc::UnboundedSender<MediaCommand>,
 }
 
@@ -450,19 +455,27 @@ async fn run_track_lyric_pipeline(
     }
 
     // Background Smart Audio Intelligence:
-    // Vocal-triggered 2-stage AcoustID + offline Whisper alignment so lyric speed & intro offset auto-lock to the song!
+    // Vocal-triggered 2-stage AcoustID + offline Whisper alignment so lyric speed & cut-intro offset auto-lock!
     let needs_id = result.as_ref().map(|r| r.uncertain || r.lines.is_empty()).unwrap_or(true);
     let has_anchors = result.as_ref().map(|r| r.caption_anchors.len() >= 2).unwrap_or(false);
+    let needs_offset_align = result
+        .as_ref()
+        .map(|r| {
+            r.sync_offset.abs() >= 1.5
+                || !r.has_real_timestamps
+                || (duration > 30.0 && r.source_duration > 30.0 && (r.source_duration - duration).abs() >= 6.0)
+        })
+        .unwrap_or(false);
 
-    if needs_id || (auto_remix && !has_anchors) {
+    if needs_id || needs_offset_align || (auto_remix && !has_anchors) {
         let app_ai = app.clone();
         let state_ai = Arc::clone(&state);
         let vid_clone = video_id.clone();
         let vkind = parsed.version_kind.clone();
         tokio::spawn(async move {
-            // Stage 1: wait until WASAPI hears >= 3.5s of actual singing vocals (or max 12s fallback)
+            // Stage 1: wait until WASAPI hears >= 3.0s of actual singing vocals (or max 10s fallback)
             let mut vocal_ticks = 0u32;
-            for tick in 0..24u32 {
+            for tick in 0..20u32 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                     return;
@@ -471,7 +484,7 @@ async fn run_track_lyric_pipeline(
                 if dsp_s.vocal_active {
                     vocal_ticks += 1;
                 }
-                if vocal_ticks >= 7 && tick >= 10 {
+                if vocal_ticks >= 6 && tick >= 8 {
                     break;
                 }
             }
@@ -487,12 +500,12 @@ async fn run_track_lyric_pipeline(
             )
             .await;
 
-            // Stage 2: 14s later, run a second quick vocal probe if we want a 2-point tempo slope check!
+            // Stage 2: 12s later, run a second quick vocal probe to lock exact speed + offset across 2 points!
             if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                 return;
             }
             if anchors_1.len() < 3 {
-                tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
                 if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                     return;
                 }
@@ -809,6 +822,7 @@ fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> BootstrapState {
         current_track: state.current_track.lock().unwrap().clone(),
         current_lyrics: state.current_lyrics.lock().unwrap().clone(),
         current_translation: state.current_translation.lock().unwrap().clone(),
+        mandatory_update: state.mandatory_update.lock().unwrap().clone(),
         ghost_mode: state.ghost_mode.load(Ordering::Relaxed),
         debug_hud: state.debug_hud.load(Ordering::Relaxed),
     }
@@ -1666,6 +1680,8 @@ fn main() {
         hidden_by_fullscreen: Arc::new(AtomicBool::new(false)),
         saved_normal_rect: Arc::new(Mutex::new(None)),
         pending_update_path: Arc::new(Mutex::new(None)),
+        mandatory_update: Arc::new(Mutex::new(None)),
+        update_required: Arc::new(AtomicBool::new(false)),
         media_cmd_tx,
     });
 
@@ -2032,6 +2048,12 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     let mut last_emitted_paused = false;
                     loop {
+                        // Halt playback/sync immediately when a mandatory update is enforced
+                        if st.update_required.load(Ordering::Relaxed) {
+                            st.wasapi_active.store(false, Ordering::Relaxed);
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            continue;
+                        }
                         let visible = st.window_visible.load(Ordering::Relaxed)
                             && !st.window_minimized.load(Ordering::Relaxed)
                             && !st.hidden_by_fullscreen.load(Ordering::Relaxed);
@@ -2108,7 +2130,7 @@ fn main() {
                             enable_beat_hold,
                         );
 
-                        let (line_idx, line_progress, line_span_sec, word_idx) = {
+                        let (line_idx, line_start_sec, line_progress, line_span_sec, word_idx) = {
                             let lyr_guard = st.current_lyrics.lock().unwrap();
                             if let Some(lyr) = lyr_guard.as_ref() {
                                 let idx = find_lyric_line_index(&lyr.lines, mapped.lrc_time);
@@ -2130,12 +2152,12 @@ fn main() {
                                             if wi == 0 { -1 } else { (wi - 1) as i32 }
                                         })
                                         .unwrap_or(-1);
-                                    (idx, prog, span, widx)
+                                    (idx, start_t, prog, span, widx)
                                 } else {
-                                    (-1, 0.0, 3.0, -1)
+                                    (-1, 0.0, 0.0, 3.0, -1)
                                 }
                             } else {
-                                (-1, 0.0, 3.0, -1)
+                                (-1, 0.0, 0.0, 3.0, -1)
                             }
                         };
 
@@ -2156,7 +2178,9 @@ fn main() {
                             duration,
                             is_playing,
                             playback_rate,
+                            tempo_scale: mapped.tempo_scale,
                             line_idx,
+                            line_start_sec,
                             line_progress,
                             line_span_sec,
                             word_idx,
@@ -2222,15 +2246,15 @@ fn main() {
                 });
             }
 
-            // 5) Graceful ETag Background GitHub Releases Updater (45 min interval)
+            // 5) Mandatory Auto-Update Checker (4s after launch, then every 3 minutes via ETag / HTTP 304 = 0 quota!)
+            // Forces outdated running instances to stop normal mode and display the Mandatory Update screen!
             {
                 let st = Arc::clone(&state_for_setup);
                 let app_h = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                     loop {
                         let mut cfg_copy = st.config.lock().unwrap().clone();
-                        let interval_min = cfg_copy.update_check_interval_min.clamp(30, 180) as u64;
                         let outcome = check_for_updates(&st.http, &mut cfg_copy).await;
                         {
                             let mut guard = st.config.lock().unwrap();
@@ -2240,10 +2264,31 @@ fn main() {
                         }
                         if outcome.status == "available" {
                             if let Some(rel) = outcome.release {
-                                let _ = app_h.emit("update-available", &rel);
+                                st.update_required.store(true, Ordering::SeqCst);
+                                st.wasapi_active.store(false, Ordering::SeqCst);
+                                st.ghost_mode.store(false, Ordering::SeqCst);
+                                *st.mandatory_update.lock().unwrap() = Some(rel.clone());
+
+                                if let Some(w) = app_h.get_webview_window("main") {
+                                    #[cfg(windows)]
+                                    if let Ok(hwnd) = w.hwnd() {
+                                        win_native::set_click_through(hwnd.0 as isize, false);
+                                    }
+                                    // Expand out of Pill mode so the mandatory update UI is clearly visible
+                                    let is_pill = st.config.lock().unwrap().dock_mode != "off";
+                                    if is_pill {
+                                        apply_dock_geometry(&w, &st, "off");
+                                    }
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                                let _ = app_h.emit("ghost-changed", false);
+                                let _ = app_h.emit("mandatory-update-required", &rel);
+                                break;
                             }
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(interval_min * 60)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
                     }
                 });
             }
@@ -2506,6 +2551,20 @@ mod tests {
         assert_eq!(opened.len(), 2);
         assert!((opened[0].0 - 12.5).abs() < 0.01);
         assert!(opened[0].1.contains("Đêm nay"));
+
+        // 5. Cut-intro album edit (e.g. Cry For Me 303s album LRC with t_first=43.28s vs 215.3s YouTube edit)
+        //    MUST preserve 1.00x song speed + exact +28.8s offset instead of falsely speeding up to 1.4x!
+        let cry_lines = vec![
+            LyricLine { time: 43.28, text: "この橋の向こうに".into(), words: None },
+            LyricLine { time: 48.62, text: "喜びが".into(), words: None },
+            LyricLine { time: 74.83, text: "失った希望を".into(), words: None },
+        ];
+        let mut eng = RemixSyncEngine::new();
+        eng.configure_track("original", None, None, 215.3, 303.0, 28.8, &cry_lines);
+        assert!((eng.tempo_scale() - 1.0).abs() < 1e-6, "Cut-intro album edit must stay at 1.00x speed!");
+        let silent_audio = AudioDspSnapshot::default();
+        let mapped = eng.map_position(46.0, &silent_audio, false);
+        assert!((mapped.lrc_time - 74.8).abs() < 0.15, "At 0:46 YT, LRC should align to 74.83s (失った希望を)");
     }
 }
 

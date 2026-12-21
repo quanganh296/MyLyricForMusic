@@ -4,12 +4,12 @@
  * Lets all LyricOverlay desktop users enjoy contextual Groq AI lyrics translation
  * and AcoustID audio fingerprinting WITHOUT entering any personal API keys.
  *
- * Secrets (set via `wrangler secret put`, NEVER committed to Git):
+ * Encrypted Secrets (stored on Cloudflare, NEVER committed to Git):
  *   - GROQ_API_KEY
  *   - ACOUSTID_API_KEY
  *
- * KV Namespace binding:
- *   - LYRIC_CACHE
+ * Bindings:
+ *   - LYRIC_CACHE (Workers KV Namespace)
  */
 
 const CORS_HEADERS = {
@@ -29,6 +29,14 @@ const LANG_NAMES = {
   es: "Spanish",
   fr: "French",
 };
+
+function logInfo(event, fields = {}) {
+  console.log(JSON.stringify({ level: "info", event, ...fields }));
+}
+
+function logError(event, fields = {}) {
+  console.error(JSON.stringify({ level: "error", event, ...fields }));
+}
 
 function jsonResp(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -51,7 +59,6 @@ async function sha256Hex(text) {
 
 function stripThinkAndFences(raw) {
   let s = String(raw || "").trim();
-  // Remove reasoning blocks like <think>...</think> if emitted by reasoning models
   s = s.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   if (s.startsWith("```")) {
     s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
@@ -59,7 +66,7 @@ function stripThinkAndFences(raw) {
   return s;
 }
 
-async function checkRateLimit(env, ip, scope, maxPerHour) {
+async function checkRateLimit(env, ctx, ip, scope, maxPerHour) {
   if (!env.LYRIC_CACHE) return { allowed: true, remaining: maxPerHour };
   const hourBucket = Math.floor(Date.now() / 3_600_000);
   const ipHash = (await sha256Hex(ip || "unknown")).slice(0, 16);
@@ -68,7 +75,7 @@ async function checkRateLimit(env, ip, scope, maxPerHour) {
   if (cur >= maxPerHour) {
     return { allowed: false, remaining: 0 };
   }
-  await env.LYRIC_CACHE.put(key, String(cur + 1), { expirationTtl: 3900 });
+  ctx.waitUntil(env.LYRIC_CACHE.put(key, String(cur + 1), { expirationTtl: 3900 }));
   return { allowed: true, remaining: Math.max(0, maxPerHour - cur - 1) };
 }
 
@@ -93,7 +100,6 @@ async function discoverLiveGroqModels(apiKey) {
           !low.includes("playai")
         );
       });
-    // Prefer Qwen / GPT-OSS / Llama instruction chat models
     list.sort((a, b) => {
       const rank = (s) => {
         const l = s.toLowerCase();
@@ -107,7 +113,8 @@ async function discoverLiveGroqModels(apiKey) {
       return rank(a) - rank(b);
     });
     return list.slice(0, 3);
-  } catch {
+  } catch (err) {
+    logError("groq_model_discovery_failed", { error: String(err) });
     return [];
   }
 }
@@ -116,7 +123,7 @@ async function callGroqTranslate(apiKey, model, uniqueLines, title, artist, targ
   const targetName = LANG_NAMES[(targetLang || "vi").toLowerCase()] || "Vietnamese";
   const numbered = uniqueLines.map((line, i) => `${i}: ${line}`).join("\n");
   const romaRule = needRomaji
-    ? 'For non-Latin lines (Japanese/Korean/Chinese/Thai/Russian), put clean natural phonetic romanization (Romaji/Pinyin/Revised Romanization) in field "r"; for Latin lines leave "r" as "".'
+    ? 'For non-Latin lines (Japanese/Korean/Chinese/Thai/Russian), put clean natural phonetic romanization (Romaji/Pinyin/Revised Romanization) with natural capitalization in field "r"; for Latin lines leave "r" as "".'
     : 'Leave field "r" as "" for all lines.';
 
   const sysPrompt =
@@ -145,6 +152,7 @@ async function callGroqTranslate(apiKey, model, uniqueLines, title, artist, targ
   });
 
   if (!res.ok) {
+    logError("groq_upstream_error", { model, status: res.status });
     return { ok: false, status: res.status };
   }
 
@@ -173,7 +181,7 @@ async function callGroqTranslate(apiKey, model, uniqueLines, title, artist, targ
   return { ok: true, roma, trans };
 }
 
-async function handleTranslate(request, env) {
+async function handleTranslate(request, env, ctx) {
   let body;
   try {
     body = await request.json();
@@ -193,7 +201,7 @@ async function handleTranslate(request, env) {
     return jsonResp({ error: "No lines provided" }, 400);
   }
 
-  // 1. Shared Global KV Cache Lookup (0 tokens, ~30ms, does NOT consume user rate limit!)
+  // 1. Shared Global KV Cache Lookup (0 Groq tokens, ~30ms, does NOT consume rate limit)
   const cacheHash = await sha256Hex(`${targetLang}|${needRomaji ? 1 : 0}|${lines.join("\n")}`);
   const cacheKey = `tr:v1:${cacheHash}`;
   if (env.LYRIC_CACHE) {
@@ -201,16 +209,10 @@ async function handleTranslate(request, env) {
     if (cachedRaw) {
       try {
         const cached = JSON.parse(cachedRaw);
-        return jsonResp(
-          {
-            ...cached,
-            cached: true,
-          },
-          200,
-          { "X-Cache": "HIT" }
-        );
+        logInfo("translate_cache_hit", { target_lang: targetLang, line_count: lines.length });
+        return jsonResp({ ...cached, cached: true }, 200, { "X-Cache": "HIT" });
       } catch {
-        // Ignore corrupted entry and refresh
+        // Ignore corrupted entry and regenerate
       }
     }
   }
@@ -222,12 +224,13 @@ async function handleTranslate(request, env) {
   // 2. Per-IP Rate Limit on uncached AI generations only
   const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
   const maxPerHour = Number(env.RATE_LIMIT_PER_HOUR || "35");
-  const rl = await checkRateLimit(env, ip, "tr", maxPerHour);
+  const rl = await checkRateLimit(env, ctx, ip, "tr", maxPerHour);
   if (!rl.allowed) {
+    logInfo("translate_rate_limited", { target_lang: targetLang });
     return jsonResp({ error: "Hourly translation quota reached, fallback to local engine" }, 429);
   }
 
-  // 3. Call Groq with primary -> fallback -> dynamic live model discovery
+  // 3. Call Groq with primary -> fallback -> live model discovery
   const primary = (env.PRIMARY_GROQ_MODEL || "qwen/qwen3.8-27b").trim();
   const fallbacks = (env.FALLBACK_GROQ_MODELS || "openai/gpt-oss-120b,openai/gpt-oss-20b")
     .split(",")
@@ -260,7 +263,6 @@ async function handleTranslate(request, env) {
     if (r.status !== 404) allNotFound = false;
   }
 
-  // Auto-discover active models from Groq if hardcoded models rotated
   if (!result && allNotFound) {
     const liveModels = await discoverLiveGroqModels(env.GROQ_API_KEY);
     for (const mod of liveModels) {
@@ -297,13 +299,14 @@ async function handleTranslate(request, env) {
 
   if (env.LYRIC_CACHE) {
     const ttl = Number(env.CACHE_TTL_SECONDS || "15552000"); // 180 days shared cache
-    await env.LYRIC_CACHE.put(cacheKey, JSON.stringify(out), { expirationTtl: ttl });
+    ctx.waitUntil(env.LYRIC_CACHE.put(cacheKey, JSON.stringify(out), { expirationTtl: ttl }));
   }
 
+  logInfo("translate_cache_miss", { target_lang: targetLang, model: usedModel, line_count: lines.length });
   return jsonResp(out, 200, { "X-Cache": "MISS" });
 }
 
-async function handleAcoustId(request, env) {
+async function handleAcoustId(request, env, ctx) {
   let body;
   try {
     body = await request.json();
@@ -322,6 +325,7 @@ async function handleAcoustId(request, env) {
   if (env.LYRIC_CACHE) {
     const cachedRaw = await env.LYRIC_CACHE.get(cacheKey);
     if (cachedRaw) {
+      logInfo("acoustid_cache_hit", { duration });
       return new Response(cachedRaw, {
         status: 200,
         headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS, "X-Cache": "HIT" },
@@ -334,7 +338,7 @@ async function handleAcoustId(request, env) {
   }
 
   const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
-  const rl = await checkRateLimit(env, ip, "aid", 45);
+  const rl = await checkRateLimit(env, ctx, ip, "aid", 45);
   if (!rl.allowed) {
     return jsonResp({ error: "Rate limited" }, 429);
   }
@@ -351,12 +355,14 @@ async function handleAcoustId(request, env) {
     body: form.toString(),
   });
   if (!res.ok) {
+    logError("acoustid_upstream_error", { status: res.status });
     return jsonResp({ error: "AcoustID upstream error" }, 502);
   }
   const text = await res.text();
   if (env.LYRIC_CACHE) {
-    await env.LYRIC_CACHE.put(cacheKey, text, { expirationTtl: 604800 });
+    ctx.waitUntil(env.LYRIC_CACHE.put(cacheKey, text, { expirationTtl: 604800 }));
   }
+  logInfo("acoustid_cache_miss", { duration });
   return new Response(text, {
     status: 200,
     headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS, "X-Cache": "MISS" },
@@ -364,7 +370,7 @@ async function handleAcoustId(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -379,12 +385,11 @@ export default {
       });
     }
     if (request.method === "POST" && url.pathname === "/v1/translate") {
-      return handleTranslate(request, env);
+      return handleTranslate(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/acoustid") {
-      return handleAcoustId(request, env);
+      return handleAcoustId(request, env, ctx);
     }
     return jsonResp({ error: "Not found" }, 404);
   },
 };
-

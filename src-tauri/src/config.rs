@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 pub const APP_NAME: &str = "LyricOverlay";
 pub const APP_VERSION: &str = "v1.0.1";
 pub const GITHUB_REPO: &str = "quanganh296/MyLyricForMusic";
-/// Optional default Cloudflare Worker proxy URL baked in for all public users (leave empty until deployed).
-pub const DEFAULT_PROXY_URL: &str = "";
+/// Default Cloudflare Worker shared proxy URL baked in for all public users (no personal API key required).
+pub const DEFAULT_PROXY_URL: &str = "https://lyricoverlay-proxy.lyricoverlay-qn.workers.dev";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceOffsetEntry {

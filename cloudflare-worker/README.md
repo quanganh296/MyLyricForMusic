@@ -1,34 +1,22 @@
 # LyricOverlay Shared Proxy (Cloudflare Workers + KV Cache)
 
-Proxy miễn phí giúp **mọi người dùng LyricOverlay đều có dịch lời AI ngữ cảnh (Groq) + nhận diện âm thanh (AcoustID) mà KHÔNG cần biết hay tự nhập API key**, đồng thời **dùng chung kho cache toàn cầu** để các bài hát đã dịch phản hồi ngay trong ~30ms và không tốn thêm lượt API.
+Proxy dùng chung chạy trên **Cloudflare Workers + Workers KV Cache** (`https://lyricoverlay-proxy.lyricoverlay-qn.workers.dev`), giúp mọi người dùng LyricOverlay đều có **dịch lời ngữ cảnh AI (Groq)** và **nhận diện bài hát từ âm thanh (AcoustID)** mà **không cần tự tạo hay nhập API Key**.
 
-## Triển khai trong 2 phút (Gói Free — 100.000 lượt/ngày)
+## Kiến trúc
+- **`GET /health`**: Kiểm tra trạng thái proxy, kết nối secrets và KV cache.
+- **`POST /v1/translate`**:
+  1. Tra **Shared KV Cache** (TTL 180 ngày) theo SHA-256 của lời bài hát + ngôn ngữ đích → trả ngay ~30ms, **0 token Groq**, không tính vào giới hạn IP.
+  2. Giới hạn 35 bài mới chưa có trong cache / giờ / IP để bảo vệ hạn mức API.
+  3. Gọi Groq (`qwen/qwen3.8-27b` → `openai/gpt-oss-120b` → `openai/gpt-oss-20b` → tự động dò model mới qua `/openai/v1/models`) bằng secret `GROQ_API_KEY` lưu mã hóa trên Cloudflare.
+- **`POST /v1/acoustid`**: Tra KV cache & chuyển tiếp dấu vân tay Chromaprint sang AcoustID bằng secret `ACOUSTID_API_KEY`.
 
-1. Đăng nhập Cloudflare (một lần):
+## Cập nhật / Triển khai lại bằng Wrangler
 ```powershell
 cd cloudflare-worker
-npx wrangler login
+npx wrangler deploy
 ```
-
-2. Tạo kho Cache dùng chung (KV Namespace):
-```powershell
-npx wrangler kv namespace create LYRIC_CACHE
-```
-Copy `id` trả về và dán thay cho `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` trong `wrangler.toml`.
-
-3. Nạp API Key bảo mật lên server Cloudflare (tuyệt đối không lưu vào Git hay `.exe`):
+Cập nhật lại secrets bảo mật khi cần:
 ```powershell
 npx wrangler secret put GROQ_API_KEY
 npx wrangler secret put ACOUSTID_API_KEY
 ```
-
-4. Deploy Worker:
-```powershell
-npx wrangler deploy
-```
-Cloudflare sẽ trả về URL dạng `https://lyricoverlay-proxy.<ten-cua-ban>.workers.dev`.
-
-## Kết nối vào ứng dụng LyricOverlay
-- **Cho riêng bạn thử nghiệm:** Dán URL Worker vào mục **Cài đặt → Ngôn ngữ & API → URL Proxy dùng chung (Cloudflare Worker)**.
-- **Cho toàn bộ người dùng tải bản phát hành từ GitHub:** Đặt hằng số `DEFAULT_PROXY_URL` trong `src-tauri/src/config.rs` thành URL Worker của bạn rồi build/push phiên bản mới — mọi người dùng mở app lên là tự dùng luôn không cần cấu hình!
-

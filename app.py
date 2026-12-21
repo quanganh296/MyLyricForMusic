@@ -96,6 +96,8 @@ DEFAULT_SETTINGS = {
     "align_mode": 0,     # 0: Center, 1: Left, 2: Right (Mode 2)
     "sync_offset": 0.0,
     "lyric_lookahead_ms": 120,
+    "auto_remix_sync": True,
+    "enable_audio_beat_sync": True,
     "enable_global_hotkeys": True,
     "always_show_controls": False,
     "acrylic_enabled": True,
@@ -111,6 +113,7 @@ DEFAULT_SETTINGS = {
     "monitor_geometries": {},
     "device_offsets_ms": {},
     "track_offsets": {},
+    "track_tempos": {},
     "win_x": 350,
     "win_y": 120,
     "win_w": 680,

@@ -479,6 +479,22 @@ class SettingsDialog(QDialog):
         self.chk_global_hotkeys.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_global_hotkeys = QLabel(tr(self.app_lang, "lbl_global_hotkeys"))
         form_sync.addRow(self.lbl_global_hotkeys, self.chk_global_hotkeys)
+
+        # Remix / Original auto tempo sync toggle
+        self.chk_auto_remix = QCheckBox(tr(self.app_lang, "chk_auto_remix"))
+        self.chk_auto_remix.setChecked(bool(self.settings.get("auto_remix_sync", True)))
+        self.chk_auto_remix.setStyleSheet("color: #f8fafc; font-size: 12px; background: transparent;")
+        self.chk_auto_remix.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_auto_remix = QLabel(tr(self.app_lang, "lbl_auto_remix"))
+        form_sync.addRow(self.lbl_auto_remix, self.chk_auto_remix)
+
+        # Live WASAPI audio beat & pre-rap vocal break-hold listener toggle
+        self.chk_audio_beat = QCheckBox(tr(self.app_lang, "chk_audio_beat"))
+        self.chk_audio_beat.setChecked(bool(self.settings.get("enable_audio_beat_sync", True)))
+        self.chk_audio_beat.setStyleSheet("color: #f8fafc; font-size: 12px; background: transparent;")
+        self.chk_audio_beat.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_audio_beat = QLabel(tr(self.app_lang, "lbl_audio_beat"))
+        form_sync.addRow(self.lbl_audio_beat, self.chk_audio_beat)
         t2_layout.addWidget(self.group_sync)
 
         self.lbl_sync_info = QLabel("")
@@ -931,6 +947,10 @@ class SettingsDialog(QDialog):
         self.spin_dev_offset.setSuffix(tr(self.app_lang, "ms_suffix"))
         self.lbl_global_hotkeys.setText(tr(self.app_lang, "lbl_global_hotkeys"))
         self.chk_global_hotkeys.setText(tr(self.app_lang, "chk_global_hotkeys"))
+        self.lbl_auto_remix.setText(tr(self.app_lang, "lbl_auto_remix"))
+        self.chk_auto_remix.setText(tr(self.app_lang, "chk_auto_remix"))
+        self.lbl_audio_beat.setText(tr(self.app_lang, "lbl_audio_beat"))
+        self.chk_audio_beat.setText(tr(self.app_lang, "chk_audio_beat"))
         self.lbl_sync_info.setText(tr(self.app_lang, "sync_note"))
 
         self.group_app_lang.setTitle(tr(self.app_lang, "grp_app_lang"))
@@ -990,6 +1010,8 @@ class SettingsDialog(QDialog):
         }
         self.settings["device_offsets_ms"] = dev_map
         self.settings["enable_global_hotkeys"] = bool(self.chk_global_hotkeys.isChecked())
+        self.settings["auto_remix_sync"] = bool(self.chk_auto_remix.isChecked())
+        self.settings["enable_audio_beat_sync"] = bool(self.chk_audio_beat.isChecked())
         self.settings["app_lang"] = self.combo_app_lang.currentData() or "vi"
         self.settings["enable_translation"] = (self.combo_translate_enable.currentIndex() == 0)
         self.settings["enable_romanization"] = (self.combo_romaji_enable.currentIndex() == 0)

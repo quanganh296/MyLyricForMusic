@@ -216,12 +216,22 @@ from modules.lyrics_translator import TranslationWorker, has_non_latin_script
 from modules.version import APP_VERSION
 from modules.i18n import tr
 from modules.karaoke_widgets import (
-    ModeDropdownButton, SegmentedModeSwitch, OutlinedLyricLabel, ThinSeekBar,
-    KaraokeLyricWidget, SplitTransitionStage, SongTitleOverlay
+    ModeDropdownButton, SegmentedModeSwitch, OutlinedLyricLabel, LyricAnimatedViewport,
+    ThinSeekBar, KaraokeLyricWidget, SplitTransitionStage, SongTitleOverlay
 )
 from modules.audio_output_popup import ClickableAudioPill, AudioOutputPopup
 from modules.media_listener import MediaState, PlaybackClock, is_browser_junk_title, is_youtube_ad_or_non_music
-from modules.lyrics_provider import parse_track_metadata, format_clean_display_title
+from modules.lyrics_provider import (
+    parse_track_metadata,
+    format_clean_display_title,
+    fetch_youtube_opening_lines,
+)
+from modules.audio_beat_listener import (
+    AudioAnalysisSnapshot,
+    RemixSyncEngine,
+    WasapiLoopbackWorker,
+    WASAPI_AVAILABLE,
+)
 from modules.playlist_manager import PlaylistStreamWorker
 from modules.wrong_lyrics_dialog import WrongLyricsDialog
 from modules.win_effects import (
@@ -419,21 +429,6 @@ class RoundVolumeSlider(QSlider):
             return
         super().mouseMoveEvent(event)
 
-    def mouseDoubleClickEvent(self, event):
-        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
-        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
-            super().mouseDoubleClickEvent(event)
-            return
-        if self._dock_mode != "off":
-            self.set_dock_mode("off", save=True)
-            event.accept()
-            return
-        if event.position().toPoint().y() <= 44:
-            self.toggle_fullscreen()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
-
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setSliderDown(False)
@@ -519,21 +514,6 @@ class WindowCaptionButton(QPushButton):
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event):
-        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
-        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
-            super().mouseDoubleClickEvent(event)
-            return
-        if self._dock_mode != "off":
-            self.set_dock_mode("off", save=True)
-            event.accept()
-            return
-        if event.position().toPoint().y() <= 44:
-            self.toggle_fullscreen()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._pressed = False
@@ -649,21 +629,6 @@ class ToolbarIconButton(QPushButton):
             self._refresh_icon()
         super().mousePressEvent(event)
 
-    def mouseDoubleClickEvent(self, event):
-        """Double-click on Pill/Dock expands back to normal window; double-click top header toggles maximize."""
-        if self.is_locked or event.button() != Qt.MouseButton.LeftButton:
-            super().mouseDoubleClickEvent(event)
-            return
-        if self._dock_mode != "off":
-            self.set_dock_mode("off", save=True)
-            event.accept()
-            return
-        if event.position().toPoint().y() <= 44:
-            self.toggle_fullscreen()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
-
     def mouseReleaseEvent(self, event):
         self._pressed = False
         self._refresh_icon()
@@ -717,6 +682,67 @@ class LyricFetchWorker(QThread):
             self.fetched.emit(self.track_gen, self.title, self.artist, self.duration, self.is_recheck, data)
 
 
+class OpeningLyricIdentifyWorker(QThread):
+    """
+    Non-blocking background worker that fetches YouTube opening sung lyrics/captions
+    and identifies the standard original song + synced LRC + exact tempo/intro anchor pairs!
+    """
+    identified = Signal(int, bool, object)  # track_gen, manual_request, lyrics_data_or_None
+
+    def __init__(
+        self,
+        provider,
+        track_gen: int,
+        video_id: str = "",
+        caption_url: str = "",
+        duration: float = 0.0,
+        is_remix: bool = False,
+        version_kind: str = "original",
+        manual_request: bool = False,
+    ):
+        super().__init__()
+        self.provider = provider
+        self.track_gen = int(track_gen)
+        self.video_id = str(video_id or "")
+        self.caption_url = str(caption_url or "")
+        self.duration = float(duration or 0.0)
+        self.is_remix = bool(is_remix)
+        self.version_kind = str(version_kind or "original")
+        self.manual_request = bool(manual_request)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        if self._cancelled:
+            return
+        try:
+            opening_lines = fetch_youtube_opening_lines(
+                video_id=self.video_id,
+                caption_url=self.caption_url,
+                timeout=4.5,
+            )
+            if self._cancelled or not opening_lines:
+                if not self._cancelled:
+                    self.identified.emit(self.track_gen, self.manual_request, None)
+                return
+            res = None
+            if hasattr(self.provider, "identify_by_opening_lyrics"):
+                res = self.provider.identify_by_opening_lyrics(
+                    opening_lines,
+                    duration=self.duration,
+                    is_remix=self.is_remix,
+                    version_kind=self.version_kind,
+                )
+            if not self._cancelled:
+                self.identified.emit(self.track_gen, self.manual_request, res)
+        except Exception as e:
+            print(f"[OpeningLyricIdentifyWorker Error] {e}")
+            if not self._cancelled:
+                self.identified.emit(self.track_gen, self.manual_request, None)
+
+
 class LyricOverlayWindow(QWidget):
     request_settings = Signal()
     request_search = Signal()
@@ -761,6 +787,19 @@ class LyricOverlayWindow(QWidget):
         self._pending_yt_intro_sec = 0.0
         self._is_bt_output_active = False
         self.playback_clock = PlaybackClock(slew_threshold_sec=0.20, slew_rate=0.35)
+        self.remix_engine = RemixSyncEngine()
+        self._last_audio_snap: Optional[AudioAnalysisSnapshot] = None
+        self._last_break_placeholder: Optional[str] = None
+        self._opening_id_worker = None
+        self._old_opening_workers = []
+        self._opening_id_tried_gen = -1
+        self.audio_beat_worker: Optional[WasapiLoopbackWorker] = None
+        app_inst_init = QApplication.instance()
+        is_offscreen_init = (app_inst_init is not None and app_inst_init.platformName().lower() == "offscreen")
+        if WASAPI_AVAILABLE and not is_offscreen_init:
+            self.audio_beat_worker = WasapiLoopbackWorker(self)
+            self.audio_beat_worker.analysis_updated.connect(self._on_audio_analysis_updated)
+            self.audio_beat_worker.start()
         self._lyric_line_times: List[float] = []
         self._active_device_key: str = "default"
         self._active_device_name: str = ""
@@ -901,6 +940,8 @@ class LyricOverlayWindow(QWidget):
             self._native_move_filter = None
         if hasattr(self, "sync_timer") and self.sync_timer:
             self.sync_timer.stop()
+        if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "stop_animation"):
+            self.lyrics_widget.stop_animation(reset=True)
         if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
             self.vol_sync_timer.stop()
         if hasattr(self, "_track_debounce_timer") and self._track_debounce_timer:
@@ -923,6 +964,19 @@ class LyricOverlayWindow(QWidget):
             fw.cancel()
             fw.wait(150)
         self._old_fetch_workers.clear()
+        if getattr(self, "_opening_id_worker", None) is not None:
+            self._opening_id_worker.cancel()
+            self._opening_id_worker.wait(250)
+            self._opening_id_worker = None
+        for ow in list(getattr(self, "_old_opening_workers", [])):
+            ow.cancel()
+            ow.wait(120)
+        if hasattr(self, "_old_opening_workers"):
+            self._old_opening_workers.clear()
+        if getattr(self, "audio_beat_worker", None) is not None:
+            self.audio_beat_worker.stop()
+            self.audio_beat_worker.wait(400)
+            self.audio_beat_worker = None
         if self.translation_worker:
             self.translation_worker.cancel()
             self.translation_worker.wait(400)
@@ -1082,51 +1136,50 @@ class LyricOverlayWindow(QWidget):
         # ---------------------------------------------------------
         # 2. Main Animated Split Stage (Left/Center: Lyrics | Right: Video)
         # ---------------------------------------------------------
-        self.lyrics_widget = QWidget()
-        self.lyrics_widget.setMouseTracking(True)
-        self.lyrics_box = QVBoxLayout(self.lyrics_widget)
+        self.lyrics_widget = LyricAnimatedViewport()
+        self.lyrics_box = QVBoxLayout(self.lyrics_widget.content)
         self.lyrics_box.setSpacing(3)
         self.lyrics_box.setContentsMargins(4, 2, 4, 2)
 
         self.lyrics_box.addStretch(1)
 
-        self.lbl_prev2 = OutlinedLyricLabel("")
+        self.lbl_prev2 = OutlinedLyricLabel("", self.lyrics_widget.content)
         self.lbl_prev2.setObjectName("FarLyric")
         self.lbl_prev2.setWordWrap(True)
         self.lbl_prev2.set_outline_alpha(120)
 
-        self.lbl_prev = OutlinedLyricLabel("")
+        self.lbl_prev = OutlinedLyricLabel("", self.lyrics_widget.content)
         self.lbl_prev.setObjectName("PrevLyric")
         self.lbl_prev.setWordWrap(True)
         self.lbl_prev.set_outline_alpha(150)
 
-        self.lbl_active = OutlinedLyricLabel("Chờ bài hát từ YouTube, Spotify, Chrome, Edge...")
+        self.lbl_active = OutlinedLyricLabel("Chờ bài hát từ YouTube, Spotify, Chrome, Edge...", self.lyrics_widget.content)
         self.lbl_active.setObjectName("ActiveLyric")
         self.lbl_active.setWordWrap(True)
         self.lbl_active.set_outline_alpha(200)
 
-        self.karaoke_widget = KaraokeLyricWidget(self.lyrics_widget)
+        self.karaoke_widget = KaraokeLyricWidget(self.lyrics_widget.content)
         self.karaoke_widget.set_static_text("Chờ bài hát từ YouTube, Spotify, Chrome, Edge...")
         self.karaoke_widget.setVisible(False)
 
-        self.lbl_active_romaji = OutlinedLyricLabel("")
+        self.lbl_active_romaji = OutlinedLyricLabel("", self.lyrics_widget.content)
         self.lbl_active_romaji.setObjectName("ActiveRomaji")
         self.lbl_active_romaji.setWordWrap(True)
         self.lbl_active_romaji.set_outline_alpha(175)
         self.lbl_active_romaji.setVisible(False)
 
-        self.lbl_active_trans = OutlinedLyricLabel("")
+        self.lbl_active_trans = OutlinedLyricLabel("", self.lyrics_widget.content)
         self.lbl_active_trans.setObjectName("ActiveTransLyric")
         self.lbl_active_trans.setWordWrap(True)
         self.lbl_active_trans.set_outline_alpha(190)
         self.lbl_active_trans.setVisible(False)
 
-        self.lbl_next = OutlinedLyricLabel("")
+        self.lbl_next = OutlinedLyricLabel("", self.lyrics_widget.content)
         self.lbl_next.setObjectName("NextLyric")
         self.lbl_next.setWordWrap(True)
         self.lbl_next.set_outline_alpha(150)
 
-        self.lbl_next2 = OutlinedLyricLabel("")
+        self.lbl_next2 = OutlinedLyricLabel("", self.lyrics_widget.content)
         self.lbl_next2.setObjectName("FarLyric")
         self.lbl_next2.setWordWrap(True)
         self.lbl_next2.set_outline_alpha(120)
@@ -1148,6 +1201,17 @@ class LyricOverlayWindow(QWidget):
         self.lyrics_box.addWidget(self.lbl_next)
         self.lyrics_box.addWidget(self.lbl_next2)
         self.lyrics_box.addStretch(1)
+
+        self.lyrics_widget.bind_lyric_widgets(
+            lbl_prev2=self.lbl_prev2,
+            lbl_prev=self.lbl_prev,
+            lbl_active=self.lbl_active,
+            karaoke_widget=self.karaoke_widget,
+            lbl_romaji=self.lbl_active_romaji,
+            lbl_trans=self.lbl_active_trans,
+            lbl_next=self.lbl_next,
+            lbl_next2=self.lbl_next2,
+        )
 
         # Right Video Pane (Mode 1 & Mode 3 Karaoke when Video is ON)
         self.video_display = RoundedVideoDisplay(self.container)
@@ -1936,13 +2000,19 @@ class LyricOverlayWindow(QWidget):
             self._maybe_retry_lyrics_with_orig_title()
 
     def _on_ytdlp_track_metadata_resolved(self, req_key: str, vid: str, meta: dict):
-        """Captures structured track/artist/album metadata from yt-dlp and retries low-confidence lyrics once."""
-        if not isinstance(meta, dict) or not (meta.get("track") or meta.get("artist")):
+        """Captures structured track/artist/album, description credits & caption URL from yt-dlp."""
+        if not isinstance(meta, dict):
+            return
+        has_credit = bool(
+            meta.get("track") or meta.get("artist") or meta.get("description_track") or meta.get("description_artist")
+        )
+        has_caption = bool(meta.get("caption_url"))
+        if not has_credit and not has_caption:
             return
         if req_key and self._current_video_req_key and req_key != self._current_video_req_key:
             return
         self._resolved_ytdlp_meta = dict(meta)
-        if self.current_media_state and self.current_media_state.title:
+        if has_credit and self.current_media_state and self.current_media_state.title:
             self.lbl_song_info.setText(
                 format_clean_display_title(
                     self.current_media_state.title,
@@ -1953,11 +2023,23 @@ class LyricOverlayWindow(QWidget):
         # Never cancel an in-flight initial lyric fetch; wait for _on_lyrics_fetched to retry if needed!
         if self._is_lyric_fetch_inflight() and self.current_lyrics is None:
             return
-        self._maybe_retry_lyrics_with_ytdlp_meta(video_id=vid or self.current_video_id or "")
+        retried = False
+        if has_credit:
+            retried = self._maybe_retry_lyrics_with_ytdlp_meta(video_id=vid or self.current_video_id or "")
+        if not retried and has_caption:
+            cur_uncertain = (
+                self.current_lyrics is None
+                or bool(self.current_lyrics.get("uncertain"))
+                or not bool(self.current_lyrics.get("has_real_timestamps"))
+            )
+            if cur_uncertain:
+                self._maybe_identify_by_opening_lyrics(manual=False)
 
     def _maybe_retry_lyrics_with_ytdlp_meta(self, video_id: str = "") -> bool:
         meta = getattr(self, "_resolved_ytdlp_meta", None)
-        if not isinstance(meta, dict) or not (meta.get("track") or meta.get("artist")):
+        if not isinstance(meta, dict) or not (
+            meta.get("track") or meta.get("artist") or meta.get("description_track") or meta.get("description_artist")
+        ):
             return False
         if getattr(self, "_ytdlp_meta_retried_gen", -1) == self._track_gen:
             return False
@@ -2484,6 +2566,8 @@ class LyricOverlayWindow(QWidget):
 
         self._base_active_font_size = active_font_size
         self._active_color_hi = color_hi
+        self._active_color_sub = color_sub
+        self._active_color_far = color_far
         self._active_font_stack = font_stack
         self._active_font_family = font_family
 
@@ -2544,7 +2628,7 @@ class LyricOverlayWindow(QWidget):
                 font-family: {font_stack};
                 font-size: {max(12, active_font_size - 6)}px;
                 color: {color_sub};
-                padding: 1px 0;
+                padding: 3px 0;
             }}
             #FarLyric {{
                 font-family: {font_stack};
@@ -2713,7 +2797,9 @@ class LyricOverlayWindow(QWidget):
                 self.set_controls_visible(False, animate=False)
             self._update_seek_buttons_visibility()
 
-        # Live toggle Win32 global hotkeys based on settings['enable_global_hotkeys']
+        # Live toggle Win32 global hotkeys & WASAPI beat listener based on updated settings
+        if hasattr(self, "sync_timer") and self.sync_timer:
+            self._update_render_timer_state()
         if bool(settings.get("enable_global_hotkeys", True)):
             if self.isVisible():
                 self._register_global_hotkeys()
@@ -3257,6 +3343,12 @@ class LyricOverlayWindow(QWidget):
 
         self._rebuild_lyric_time_index()
         self.current_line_index = -99
+        self._last_break_placeholder = None
+        self._configure_remix_engine_for_current_lyrics(
+            req_title=req_title,
+            req_artist=req_artist,
+            req_dur=req_dur,
+        )
         self.lbl_active_romaji.setText("")
         self.lbl_active_romaji.setVisible(False)
         self.lbl_active_trans.setText("")
@@ -3270,7 +3362,9 @@ class LyricOverlayWindow(QWidget):
         if not effective_recheck and (not lyrics_data or is_uncertain or not lyrics_data.get("has_real_timestamps") or low_conf):
             retried = self._maybe_retry_lyrics_with_orig_title()
             if not retried:
-                self._maybe_retry_lyrics_with_ytdlp_meta(video_id=self.current_video_id or "")
+                retried = self._maybe_retry_lyrics_with_ytdlp_meta(video_id=self.current_video_id or "")
+            if not retried and (not lyrics_data or is_uncertain or not lyrics_data.get("has_real_timestamps")):
+                self._maybe_identify_by_opening_lyrics(manual=False)
 
     # ---------------------------------------------------------
     # Media & Lyrics Sync
@@ -3308,7 +3402,15 @@ class LyricOverlayWindow(QWidget):
             self._active_track_identity = None
             self._track_debounce_timer.stop()
             self._cancel_inflight_lyric_fetch()
+            self._cancel_inflight_opening_id()
             self._track_gen = self._gen_tracker.cancel_all()
+            self.remix_engine.reset_for_new_track()
+            if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "stop_animation"):
+                self.lyrics_widget.stop_animation(reset=True)
+            self._last_break_placeholder = None
+            self._last_audio_snap = None
+            if self.audio_beat_worker is not None:
+                self.audio_beat_worker.request_reset()
             self._set_wrong_lyrics_alert(False)
             self._prev_track_gsmtc_bytes = None
             self._last_gsmtc_thumb_bytes = None
@@ -3354,6 +3456,15 @@ class LyricOverlayWindow(QWidget):
             # Immediately cancel in-flight fetch & clear stale lyrics so rapid track switches NEVER show old lyrics!
             self._track_debounce_timer.stop()
             self._cancel_inflight_lyric_fetch()
+            self._cancel_inflight_opening_id()
+            self.remix_engine.reset_for_new_track()
+            if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "stop_animation"):
+                self.lyrics_widget.stop_animation(reset=True)
+            self._last_break_placeholder = None
+            self._last_audio_snap = None
+            self._opening_id_tried_gen = -1
+            if self.audio_beat_worker is not None:
+                self.audio_beat_worker.request_reset()
             track_dur = float(getattr(media_state, "duration", 0.0) or 0.0)
             self._track_gen = self._gen_tracker.begin_track(new_title, new_artist, duration=track_dur)
             self._active_track_identity = (new_title, new_artist)
@@ -3556,6 +3667,204 @@ class LyricOverlayWindow(QWidget):
         lines = (self.current_lyrics or {}).get("lines") or []
         self._lyric_line_times = [float(ln.get("time", 0.0)) for ln in lines]
 
+    def _on_audio_analysis_updated(self, snap: AudioAnalysisSnapshot) -> None:
+        self._last_audio_snap = snap
+
+    def _lookup_saved_track_tempo(
+        self,
+        video_id: Optional[str] = None,
+        title: Optional[str] = None,
+        artist: Optional[str] = None,
+    ) -> Optional[float]:
+        store = self.settings.get("track_tempos")
+        if not isinstance(store, dict):
+            return None
+        for key in self._get_track_offset_keys(video_id=video_id, title=title, artist=artist):
+            if key in store:
+                try:
+                    val = float(store[key])
+                    if 0.65 <= val <= 1.50:
+                        return round(val, 3)
+                except Exception:
+                    continue
+        return None
+
+    def _persist_track_tempo(self, tempo_scale: Optional[float], emit_autosave: bool = True) -> None:
+        keys = self._get_track_offset_keys()
+        if not keys:
+            return
+        store = self.settings.get("track_tempos")
+        if not isinstance(store, dict):
+            store = {}
+        if tempo_scale is None or abs(float(tempo_scale) - 1.0) < 0.005:
+            for k in keys:
+                store.pop(k, None)
+        else:
+            val = round(max(0.65, min(1.50, float(tempo_scale))), 3)
+            for k in keys:
+                store[k] = val
+            if len(store) > 300:
+                for old_k in list(store.keys())[:len(store) - 300]:
+                    store.pop(old_k, None)
+        self.settings["track_tempos"] = store
+        if emit_autosave:
+            self.settings_autosave.emit(self.settings)
+
+    def _configure_remix_engine_for_current_lyrics(
+        self,
+        req_title: str = "",
+        req_artist: str = "",
+        req_dur: float = 0.0,
+    ) -> None:
+        if not self.current_lyrics or not self.current_lyrics.get("lines"):
+            self.remix_engine.reset_for_new_track()
+            return
+        lines = self.current_lyrics.get("lines") or []
+        parsed = parse_track_metadata(req_title or self.current_lyrics.get("req_title", ""), req_artist, ytdlp_meta=self._resolved_ytdlp_meta)
+        vk = str(self.current_lyrics.get("version_kind") or parsed.version_kind or "original")
+        exp_scale = self.current_lyrics.get("explicit_tempo_scale")
+        if exp_scale is None:
+            exp_scale = parsed.explicit_tempo_scale
+        orig_dur = float(self.current_lyrics.get("source_duration") or 0.0)
+        trk_dur = float(req_dur or self.current_lyrics.get("track_duration") or (getattr(self.current_media_state, "duration", 0.0) if self.current_media_state else 0.0) or 0.0)
+        saved_tempo = self._lookup_saved_track_tempo(
+            video_id=self.current_video_id,
+            title=req_title or self.current_lyrics.get("req_title", ""),
+            artist=req_artist or self.current_lyrics.get("req_artist", ""),
+        )
+        caption_anchors = self.current_lyrics.get("caption_anchors")
+        auto_remix_on = bool(self.settings.get("auto_remix_sync", True))
+        self.remix_engine.configure_for_lyrics(
+            lines=lines,
+            version_kind=vk,
+            track_duration=trk_dur,
+            orig_duration=orig_dur,
+            explicit_tempo_scale=exp_scale,
+            caption_anchors=caption_anchors,
+            saved_tempo_scale=saved_tempo,
+            auto_remix_enabled=auto_remix_on,
+        )
+        if self.remix_engine.detected_kind != "original" and abs(self.remix_engine.tempo_scale - 1.0) >= 0.01:
+            self._show_status_toast(
+                tr(self._lang(), "remix_toast_mode", badge=self.remix_engine.format_mode_badge()),
+                duration_ms=2200,
+            )
+
+    def _set_remix_mode_override(self, mode: str) -> None:
+        loc_pos = self.playback_clock.get_position() if self.current_media_state else 0.0
+        self.remix_engine.set_mode_override(mode, local_pos=loc_pos)
+        if mode == "original":
+            self._persist_track_tempo(None, emit_autosave=True)
+        elif mode == "remix":
+            self._persist_track_tempo(self.remix_engine.tempo_scale, emit_autosave=True)
+        self._last_break_placeholder = None
+        self.current_line_index = -99
+        self._show_status_toast(
+            tr(self._lang(), "remix_toast_mode", badge=self.remix_engine.format_mode_badge()),
+            duration_ms=2000,
+        )
+        self.update_lyric_display()
+
+    def _adjust_remix_tempo(self, delta: float) -> None:
+        loc_pos = self.playback_clock.get_position() if self.current_media_state else 0.0
+        new_sc = self.remix_engine.adjust_tempo_scale(delta, local_pos=loc_pos)
+        self._persist_track_tempo(new_sc, emit_autosave=True)
+        self._show_status_toast(
+            tr(self._lang(), "remix_toast_mode", badge=self.remix_engine.format_mode_badge()),
+            duration_ms=1800,
+        )
+        self.update_lyric_display()
+
+    def _reset_remix_tempo(self) -> None:
+        self._set_remix_mode_override("original")
+
+    def _cancel_inflight_opening_id(self) -> None:
+        if getattr(self, "_opening_id_worker", None) is not None:
+            old_w = self._opening_id_worker
+            self._opening_id_worker = None
+            old_w.cancel()
+            try:
+                old_w.identified.disconnect()
+            except Exception:
+                pass
+            if old_w.isRunning():
+                self._old_opening_workers.append(old_w)
+                old_w.finished.connect(
+                    lambda w=old_w: self._old_opening_workers.remove(w) if w in self._old_opening_workers else None
+                )
+
+    def _maybe_identify_by_opening_lyrics(self, manual: bool = False) -> bool:
+        """Attempts to identify the original song & synced LRC from opening sung captions/lyrics."""
+        if not self.current_media_state or not self.lyrics_provider:
+            return False
+        if not manual and getattr(self, "_opening_id_tried_gen", -1) == self._track_gen:
+            return False
+        meta = self._resolved_ytdlp_meta if isinstance(self._resolved_ytdlp_meta, dict) else {}
+        cap_url = str(meta.get("caption_url") or "").strip()
+        vid = str(self.current_video_id or "").strip()
+        if not cap_url and not vid:
+            if manual:
+                self._show_status_toast(tr(self._lang(), "remix_identify_none_toast"), duration_ms=2400)
+            return False
+
+        self._cancel_inflight_opening_id()
+        self._opening_id_tried_gen = self._track_gen
+        if manual:
+            self._show_status_toast(tr(self._lang(), "remix_identifying_toast"), duration_ms=2600)
+
+        parsed = parse_track_metadata(
+            self.current_media_state.title,
+            self.current_media_state.artist,
+            ytdlp_meta=self._resolved_ytdlp_meta,
+        )
+        is_rmx = parsed.is_tempo_variant or bool(self._last_audio_snap and self._last_audio_snap.audio_suggests_remix)
+        cur_dur = float(getattr(self.current_media_state, "duration", 0.0) or 0.0)
+        worker = OpeningLyricIdentifyWorker(
+            self.lyrics_provider,
+            self._track_gen,
+            video_id=vid,
+            caption_url=cap_url,
+            duration=cur_dur,
+            is_remix=is_rmx,
+            version_kind=parsed.version_kind,
+            manual_request=manual,
+        )
+        worker.identified.connect(self._on_opening_lyrics_identified)
+        self._opening_id_worker = worker
+        worker.start()
+        return True
+
+    def _on_opening_lyrics_identified(self, gen: int, manual: bool, lyrics_data) -> None:
+        if gen != self._track_gen or not self._gen_tracker.accept_result(gen):
+            return
+        if not isinstance(lyrics_data, dict) or not lyrics_data.get("lines"):
+            if manual:
+                self._show_status_toast(tr(self._lang(), "remix_identify_none_toast"), duration_ms=2400)
+            return
+
+        req_t = self.current_media_state.title if self.current_media_state else ""
+        req_a = self.current_media_state.artist if self.current_media_state else ""
+        req_d = float(getattr(self.current_media_state, "duration", 0.0) or 0.0) if self.current_media_state else 0.0
+        lyrics_data["req_title"] = req_t
+        lyrics_data["req_artist"] = req_a
+        if self.current_video_id:
+            lyrics_data["video_id"] = self.current_video_id
+
+        self.current_lyrics = lyrics_data
+        self._set_wrong_lyrics_alert(False)
+        self.settings["sync_offset"] = 0.0
+        self._last_applied_sync_offset = 0.0
+        self._rebuild_lyric_time_index()
+        self.current_line_index = -99
+        self._last_break_placeholder = None
+        self._configure_remix_engine_for_current_lyrics(req_title=req_t, req_artist=req_a, req_dur=req_d)
+        self.update_lyric_display()
+        self._trigger_translation_if_needed()
+        self._show_status_toast(
+            tr(self._lang(), "remix_identified_toast", title=str(lyrics_data.get("title") or "")),
+            duration_ms=2600,
+        )
+
     def get_active_device_offset_ms(self) -> int:
         return resolve_device_offset_ms(
             self.settings.get("device_offsets_ms"),
@@ -3588,9 +3897,14 @@ class LyricOverlayWindow(QWidget):
             self.sync_timer.stop()
             if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
                 self.vol_sync_timer.stop()
+            if getattr(self, "audio_beat_worker", None) is not None:
+                self.audio_beat_worker.set_active(False)
             return
 
         playing = self._is_actively_playing()
+        if getattr(self, "audio_beat_worker", None) is not None:
+            want_audio = bool(playing and self.settings.get("enable_audio_beat_sync", True))
+            self.audio_beat_worker.set_active(want_audio)
         is_compact_dock = (self._dock_mode != "off") or self.is_compact
         if playing:
             if is_compact_dock:
@@ -3772,11 +4086,20 @@ class LyricOverlayWindow(QWidget):
             upd_str = f"{upd_age:.2f}s" if upd_age is not None else "n/a"
             play_str = "PLAY" if ms.is_playing else "PAUSE"
             src_str = "playlist" if self._playlist_active else str(getattr(ms, "source_event", "poll"))
+            rmx_badge = self.remix_engine.format_mode_badge()
+            asnap = self._last_audio_snap
+            if asnap is not None and asnap.audio_active:
+                bpm_s = f"{asnap.live_bpm:.0f}BPM" if asnap.live_bpm > 0 else "n/a"
+                aud_s = f"{asnap.status_label} (v={asnap.vocal_prob:.2f}, {bpm_s})"
+            else:
+                aud_s = "SILENT/OFF"
+            hold_s = f"HOLD({self.remix_engine.hold_kind})" if self.remix_engine.hold_active else f"shift={self.remix_engine.dynamic_break_shift:+.2f}s"
             txt = (
                 f"[SYNC DEBUG | {play_str} | {src_str} | {timer_lbl}]\n"
                 f"GSMTC : raw={ms.raw_position:7.3f}s  comp={gsmtc_comp:7.3f}s  upd_age={upd_str}\n"
                 f"Clock : loc={loc:7.3f}s  drift={live_drift_ms:+6.1f}ms  mode={clk.last_mode} ({clk.slew_remaining * 1000.0:+.0f}ms)\n"
-                f"Rate  : {clk.playback_rate:.2f}x | Line #{self.current_line_index}\n"
+                f"Rate  : {clk.playback_rate:.2f}x | Remix: {rmx_badge} | Line #{self.current_line_index}\n"
+                f"Audio : {aud_s} | {hold_s}\n"
                 f"Offset: trk={trk_ms:+d}ms  dev={dev_ms:+d}ms ({dev_short})  look=+{look_ms}ms"
             )
         self.lbl_debug_hud.setText(txt)
@@ -3929,18 +4252,46 @@ class LyricOverlayWindow(QWidget):
         if len(self._lyric_line_times) != len(lines):
             self._rebuild_lyric_time_index()
 
+        auto_remix_on = bool(self.settings.get("auto_remix_sync", True))
+        audio_beat_on = bool(self.settings.get("enable_audio_beat_sync", True))
+        if auto_remix_on and audio_beat_on and self._last_audio_snap is not None:
+            if self.remix_engine.maybe_adapt_from_audio_bpm(self._last_audio_snap, local_pos, auto_remix_enabled=True):
+                self._show_status_toast(
+                    tr(self._lang(), "remix_toast_mode", badge=self.remix_engine.format_mode_badge()),
+                    duration_ms=2200,
+                )
+
         track_offset = self._sanitize_sync_offset(self.settings.get("sync_offset"))
         dev_offset_ms = self.get_active_device_offset_ms()
-        effective_time = compute_effective_lyric_time(local_pos, track_offset, dev_offset_ms)
+        effective_time = self.remix_engine.map_position_to_lyric_time(local_pos, track_offset, dev_offset_ms)
         lookahead_sec = self._get_lookahead_sec()
 
-        active_idx = find_active_line_index(self._lyric_line_times, effective_time, lookahead_sec=lookahead_sec)
+        base_idx = find_active_line_index(self._lyric_line_times, effective_time, lookahead_sec=lookahead_sec)
+        active_idx, effective_time, break_placeholder = self.remix_engine.evaluate_break_hold(
+            local_pos=local_pos,
+            lyric_time=effective_time,
+            line_times=self._lyric_line_times,
+            base_active_idx=base_idx,
+            lookahead_sec=lookahead_sec,
+            audio_snap=self._last_audio_snap if audio_beat_on else None,
+            enable_audio_hold=audio_beat_on,
+            now_mono=now_m,
+        )
 
-        if active_idx != self.current_line_index:
+        if active_idx != self.current_line_index or break_placeholder != self._last_break_placeholder:
+            prev_idx = self.current_line_index
             self.current_line_index = active_idx
+            self._last_break_placeholder = break_placeholder
             intro_txt = tr(self._lang(), "intro_music")
+            interlude_txt = tr(self._lang(), "interlude_music")
 
-            if active_idx == -1:
+            if break_placeholder == "interlude":
+                prev2_text = lines[active_idx - 1]["text"] if active_idx >= 1 else ""
+                prev_text = lines[active_idx]["text"] if 0 <= active_idx < len(lines) else ""
+                active_text = interlude_txt
+                next_text = lines[active_idx + 1]["text"] if (active_idx + 1) < len(lines) else ""
+                next2_text = lines[active_idx + 2]["text"] if (active_idx + 2) < len(lines) else ""
+            elif active_idx == -1 or break_placeholder == "intro":
                 prev2_text = ""
                 prev_text = ""
                 active_text = intro_txt
@@ -3957,16 +4308,33 @@ class LyricOverlayWindow(QWidget):
             self.lbl_prev.setText(prev_text)
             self.lbl_active.setText(active_text)
             if hasattr(self, "karaoke_widget"):
-                if active_idx == -1:
+                if break_placeholder == "interlude":
+                    self.karaoke_widget.set_lyric_line([], -1, interlude_txt)
+                elif active_idx == -1 or break_placeholder == "intro":
                     self.karaoke_widget.set_lyric_line([], -1, intro_txt)
                 else:
                     self.karaoke_widget.set_lyric_line(lines, active_idx)
-            self._update_active_translation_label(active_idx)
+            self._update_active_translation_label(-1 if break_placeholder else active_idx)
             self.lbl_next.setText(next_text)
             self.lbl_next2.setText(next2_text)
 
+            if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "trigger_transition"):
+                should_anim = (prev_idx != -99) and self.isVisible() and (not getattr(self, "_in_size_move", False))
+                if should_anim:
+                    direction = -1 if (prev_idx >= 0 and active_idx < prev_idx and not break_placeholder) else 1
+                    self.lyrics_widget.trigger_transition(
+                        direction=direction,
+                        color_hi=getattr(self, "_active_color_hi", "#7dd3fc"),
+                        color_sub=getattr(self, "_active_color_sub", "rgba(255, 255, 255, 0.78)"),
+                        color_far=getattr(self, "_active_color_far", "rgba(255, 255, 255, 0.42)"),
+                        dock_mode=(self._dock_mode != "off"),
+                        animate=True,
+                    )
+                else:
+                    self.lyrics_widget.stop_animation(reset=True)
+
         # Feed real-time song position (without lookahead so word sweep begins on exact beat) to Karaoke widget
-        if self.display_mode == 3 and hasattr(self, "karaoke_widget"):
+        if self.display_mode == 3 and hasattr(self, "karaoke_widget") and not break_placeholder:
             self.karaoke_widget.set_playback_time(effective_time)
 
         self._update_debug_hud(local_pos=local_pos)
@@ -4009,6 +4377,7 @@ class LyricOverlayWindow(QWidget):
 
     def seek_media_relative(self, delta_sec: float):
         """Seeks the active video / song backward or forward by delta_sec (e.g. -10s / +10s) instantaneously."""
+        self.remix_engine.on_seek()
         delta_sec = float(delta_sec)
         if self._playlist_active and self._pl_audio_player:
             curr_ms = self._pl_audio_player.position()
@@ -4050,6 +4419,7 @@ class LyricOverlayWindow(QWidget):
 
     def seek_media_absolute(self, target_sec: float):
         """Seeks the active track directly to target_sec (called by the ~2px bottom ThinSeekBar)."""
+        self.remix_engine.on_seek()
         target = max(0.0, float(target_sec or 0.0))
         if self._playlist_active and self._pl_audio_player:
             dur_ms = self._pl_audio_player.duration()
@@ -4451,8 +4821,18 @@ class LyricOverlayWindow(QWidget):
 
         target_time = lines[target_idx]["time"]
         if self.current_media_state:
-            base_pos = self.playback_clock.get_position() + (self.get_active_device_offset_ms() / 1000.0)
-            needed_offset = max(-45.0, min(75.0, round(target_time - base_pos, 2)))
+            loc_pos = self.playback_clock.get_position()
+            learned_tempo = self.remix_engine.record_manual_sync_tap(loc_pos, target_time)
+            if learned_tempo is not None:
+                self._persist_track_tempo(learned_tempo)
+                self._show_status_toast(
+                    tr(self._lang(), "remix_toast_mode", badge=self.remix_engine.format_mode_badge()),
+                    duration_ms=2000,
+                )
+            base_lrc_pos = self.remix_engine.map_position_to_lyric_time(
+                loc_pos, 0.0, self.get_active_device_offset_ms()
+            )
+            needed_offset = max(-45.0, min(75.0, round(target_time - base_lrc_pos, 2)))
             self._track_offset_user_set = True
             self._persist_track_offset(needed_offset, emit_autosave=True)
 
@@ -4465,7 +4845,9 @@ class LyricOverlayWindow(QWidget):
                 f"{info_prefix}  ({tr(self._lang(), 'sync_saved', idx=target_idx + 1, off=needed_offset)})"
             )
 
+        prev_idx = self.current_line_index
         self.current_line_index = target_idx
+        self._last_break_placeholder = None
         self.lbl_prev2.setText(lines[target_idx - 2]["text"] if target_idx >= 2 else "")
         self.lbl_prev.setText(lines[target_idx - 1]["text"] if target_idx > 0 else "")
         self.lbl_active.setText(lines[target_idx]["text"])
@@ -4475,6 +4857,16 @@ class LyricOverlayWindow(QWidget):
         self._update_active_translation_label(target_idx)
         self.lbl_next.setText(lines[target_idx + 1]["text"] if target_idx + 1 < len(lines) else "")
         self.lbl_next2.setText(lines[target_idx + 2]["text"] if target_idx + 2 < len(lines) else "")
+        if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "trigger_transition") and self.isVisible():
+            direction = -1 if (prev_idx >= 0 and target_idx < prev_idx) else 1
+            self.lyrics_widget.trigger_transition(
+                direction=direction,
+                color_hi=getattr(self, "_active_color_hi", "#7dd3fc"),
+                color_sub=getattr(self, "_active_color_sub", "rgba(255, 255, 255, 0.78)"),
+                color_far=getattr(self, "_active_color_far", "rgba(255, 255, 255, 0.42)"),
+                dock_mode=(self._dock_mode != "off"),
+                animate=True,
+            )
 
     def toggle_lock(self):
         self.is_locked = not self.is_locked
@@ -4780,6 +5172,28 @@ class LyricOverlayWindow(QWidget):
         act_wrong = menu.addAction(IconFactory.create_icon("sliders", "#fbbf24", 14), tr(lang, "menu_wrong_lyrics"))
         act_wrong.triggered.connect(self.open_wrong_lyrics_picker)
 
+        # Remix / Tempo & Opening-Lyric Identification Submenu
+        rmx_badge = self.remix_engine.format_mode_badge()
+        if self._last_audio_snap and self._last_audio_snap.live_bpm > 0:
+            rmx_badge = f"{rmx_badge} | {self._last_audio_snap.live_bpm:.0f} BPM"
+        remix_sub = menu.addMenu(IconFactory.create_icon("clock", accent, 14), tr(lang, "menu_remix_sync", badge=rmx_badge))
+        remix_sub.setStyleSheet(menu_qss)
+        for m_key, m_i18n in (("auto", "remix_mode_auto"), ("original", "remix_mode_orig"), ("remix", "remix_mode_remix")):
+            act_rm = remix_sub.addAction(tr(lang, m_i18n))
+            act_rm.setCheckable(True)
+            act_rm.setChecked(self.remix_engine.user_mode_override == m_key)
+            act_rm.triggered.connect(lambda _c=False, mk=m_key: self._set_remix_mode_override(mk))
+        remix_sub.addSeparator()
+        act_t_up = remix_sub.addAction(tr(lang, "remix_tempo_up"))
+        act_t_up.triggered.connect(lambda _c=False: self._adjust_remix_tempo(0.02))
+        act_t_dn = remix_sub.addAction(tr(lang, "remix_tempo_down"))
+        act_t_dn.triggered.connect(lambda _c=False: self._adjust_remix_tempo(-0.02))
+        act_t_rst = remix_sub.addAction(tr(lang, "remix_tempo_reset"))
+        act_t_rst.triggered.connect(lambda _c=False: self._reset_remix_tempo())
+        remix_sub.addSeparator()
+        act_id_open = remix_sub.addAction(tr(lang, "remix_identify_opening"))
+        act_id_open.triggered.connect(lambda _c=False: self._maybe_identify_by_opening_lyrics(manual=True))
+
         act_pl = menu.addAction(IconFactory.create_icon("playlist", "#e2e8f0", 14), tr(lang, "menu_playlist"))
         act_pl.triggered.connect(self.request_playlist.emit)
 
@@ -5037,6 +5451,8 @@ class LyricOverlayWindow(QWidget):
         self._in_size_move = True
         if hasattr(self, "sync_timer") and self.sync_timer:
             self.sync_timer.stop()
+        if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "stop_animation"):
+            self.lyrics_widget.stop_animation(reset=True)
         if hasattr(self, "vol_sync_timer") and self.vol_sync_timer:
             self.vol_sync_timer.stop()
         if hasattr(self, "video_display") and self.video_display:
@@ -5351,6 +5767,8 @@ class LyricOverlayWindow(QWidget):
     def hideEvent(self, event):
         super().hideEvent(event)
         # Drop timers & video decoding to zero while hidden/minimized to tray or hidden behind fullscreen app
+        if hasattr(self, "lyrics_widget") and hasattr(self.lyrics_widget, "stop_animation"):
+            self.lyrics_widget.stop_animation(reset=True)
         self._update_render_timer_state()
         if hasattr(self, "video_display") and self.video_display:
             self.video_display.stop_video(clear_artwork=False)

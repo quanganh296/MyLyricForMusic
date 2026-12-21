@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
+import json
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 import urllib.parse
 import requests
@@ -184,12 +185,102 @@ _VERSION_PATTERNS_TOP = (
     ("piano", re.compile(r"(?i)\bpiano(?:\s+ver(?:sion)?)?\b")),
     ("live", re.compile(r"(?i)\blive\b")),
     ("lofi", re.compile(r"(?i)\blo-?fi\b")),
-    ("remix", re.compile(r"(?i)\b(remix|bootleg|cukak|vinahouse|edm|house|mashup|drill)\b")),
+    ("remix", re.compile(
+        r"(?i)(?:\b(?:remix|rmx|bootleg|cukak|orinn|vinahouse|edm|house|mashup|drill|nonstop|"
+        r"bass\s*boost(?:ed)?|dj\s+mix|club\s*mix|deep\s*house|future\s*house|trap\s*remix|"
+        r"tiktok\s*remix|mew\s*amazing)\b|nhạc\s*remix|bản\s*remix|nhạc\s*sàn|bản\s*phối)"
+    )),
     ("cover", re.compile(r"(?i)\bcover\b")),
     ("demo", re.compile(r"(?i)\bdemo\b")),
-    ("speed", re.compile(r"(?i)\b(speed\s*up|sped\s*up|slowed|reverb)\b")),
+    ("speed", re.compile(
+        r"(?i)(?:\b(?:speed\s*up|sped\s*up|nightcore|fast\s*ver(?:sion)?|slowed|daycore|reverb)\b|"
+        r"tăng\s*tốc|làm\s*chậm|\b(?:0\.[6-9]\d?|1\.[0-5]\d?)\s*x\b)"
+    )),
     ("unplugged", re.compile(r"(?i)\bunplugged\b")),
 )
+_SPEED_UP_RE = re.compile(r"(?i)(?:\b(?:speed\s*up|sped\s*up|nightcore|fast\s*ver(?:sion)?)\b|tăng\s*tốc)")
+_SLOWED_RE = re.compile(r"(?i)(?:\b(?:slowed|daycore)\b|làm\s*chậm)")
+_REMIX_HINT_RE = re.compile(
+    r"(?i)(?:\b(?:remix|rmx|bootleg|cukak|orinn|vinahouse|edm|house|mashup|nonstop|"
+    r"bass\s*boost(?:ed)?|dj\b|club\s*mix|tiktok\s*remix|mew\s*amazing)\b|nhạc\s*remix|bản\s*remix|nhạc\s*sàn|bản\s*phối)"
+)
+_EXPLICIT_SPEED_X_RE = re.compile(r"(?i)\b(0\.[6-9]\d?|1\.[0-5]\d?)\s*x\b")
+_EXPLICIT_SPEED_PCT_RE = re.compile(r"(?i)(?:speed|tempo|nhanh|chậm|slow)\s*[:=]?\s*(\d{2,3})\s*%")
+_REMIX_STRIP_PHRASE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:[a-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,18}\s+)?(?:remix|rmx|bootleg|mashup)\b(?:\s+\d{4})?|"
+    r"\b(?:cukak|orinn|vinahouse|nonstop|nightcore|daycore|speed\s*up|sped\s*up|"
+    r"slowed(?:\s*(?:\+|&|and)\s*reverb)?|bass\s*boost(?:ed)?|tiktok\s*remix|fast\s*ver(?:sion)?|"
+    r"club\s*mix|deep\s*house|future\s*house|edm\s*mix)\b(?:\s+\d{4})?|"
+    r"\b(?:0\.[6-9]\d?|1\.[0-5]\d?)\s*x\b|"
+    r"\bdj\s+[a-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,20}(?:\s+[a-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,20})?\b|"
+    r"nhạc\s*remix|bản\s*remix|nhạc\s*sàn|tăng\s*tốc|làm\s*chậm"
+    r")"
+)
+_REMIX_PRODUCER_RE = re.compile(
+    r"(?i)\b(?:([a-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,18})\s+(?:remix|rmx|bootleg)|"
+    r"(dj\s+[a-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,18})|(cukak|orinn|vinahouse|mew\s*amazing))\b"
+)
+
+
+def classify_track_version(
+    raw_title: str,
+    raw_artist: str = "",
+    ytdlp_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Optional[float], str]:
+    """
+    Classifies a playing track as 'original', 'remix', 'speed_up', or 'slowed'
+    from title, channel/artist, and optional yt-dlp metadata.
+    Returns (version_kind, explicit_tempo_scale_or_None, remix_producer_name).
+    """
+    t = (raw_title or "").strip()
+    a = (raw_artist or "").strip()
+    combined = f"{t} {a}".strip()
+    if isinstance(ytdlp_meta, dict):
+        yt_t = str(ytdlp_meta.get("track") or "").strip()
+        if yt_t and yt_t.lower() not in combined.lower():
+            combined = f"{combined} {yt_t}"
+
+    explicit_scale: Optional[float] = None
+    m_x = _EXPLICIT_SPEED_X_RE.search(t)
+    if m_x:
+        try:
+            val = float(m_x.group(1))
+            if 0.65 <= val <= 1.50 and abs(val - 1.0) >= 0.03:
+                explicit_scale = round(val, 3)
+        except Exception:
+            pass
+    if explicit_scale is None:
+        m_pct = _EXPLICIT_SPEED_PCT_RE.search(t)
+        if m_pct:
+            try:
+                val = float(m_pct.group(1)) / 100.0
+                if 0.65 <= val <= 1.50 and abs(val - 1.0) >= 0.03:
+                    explicit_scale = round(val, 3)
+            except Exception:
+                pass
+
+    producer = ""
+    m_prod = _REMIX_PRODUCER_RE.search(t)
+    if m_prod:
+        producer = next((g.strip() for g in m_prod.groups() if g and g.strip()), "")
+
+    # Order: explicit speed_up / slowed in title take priority over channel-only remix hints
+    title_has_remix = bool(_REMIX_HINT_RE.search(t))
+    channel_has_remix = (
+        bool(re.search(r"(?i)\b(?:remix|vinahouse|cukak|orinn|nonstop)\b", a))
+        and not bool(re.search(r"(?i)(?:bản\s*gốc|original\s*ver)", t))
+    )
+    has_speed_up = bool(_SPEED_UP_RE.search(t)) or (explicit_scale is not None and explicit_scale >= 1.03)
+    has_slowed = bool(_SLOWED_RE.search(t)) or (explicit_scale is not None and explicit_scale <= 0.97)
+
+    if has_speed_up and not title_has_remix:
+        return "speed_up", explicit_scale, producer
+    if has_slowed and not title_has_remix:
+        return "slowed", explicit_scale, producer
+    if title_has_remix or channel_has_remix:
+        return "remix", explicit_scale, producer
+    return "original", None, ""
 
 
 @dataclass
@@ -201,6 +292,9 @@ class ParsedTrack:
     version_tags: Set[str] = field(default_factory=set)
     is_mv: bool = False
     from_structured_meta: bool = False
+    version_kind: str = "original"  # "original" | "remix" | "speed_up" | "slowed"
+    explicit_tempo_scale: Optional[float] = None
+    remix_producer: str = ""
 
     @property
     def primary_artist(self) -> str:
@@ -209,6 +303,10 @@ class ParsedTrack:
     @property
     def artist_display(self) -> str:
         return ", ".join(self.artists)
+
+    @property
+    def is_tempo_variant(self) -> bool:
+        return self.version_kind in ("remix", "speed_up", "slowed")
 
 
 def is_record_label_or_channel(name: str) -> bool:
@@ -266,6 +364,7 @@ def _is_pure_noise_segment(seg: str) -> bool:
     if not seg:
         return True
     rem = _PURE_NOISE_PHRASE_RE.sub(" ", seg)
+    rem = _REMIX_STRIP_PHRASE_RE.sub(" ", rem)
     rem = re.sub(r"(?i)(?:[\|\-–—\(\[]\s*)?\b(?:ep|album|mixtape|mini\s*album|playlist|tracklist)\b.*$", "", rem)
     rem = re.sub(r"[\W_]+", "", rem)
     return len(rem) == 0
@@ -278,6 +377,7 @@ def _strip_noise_from_segment(seg: str) -> str:
     s = re.sub(r"[\(\[\{（［]([^)\]\}）］]*)[\)\]\}）］]", lambda m: " " if _is_pure_noise_segment(m.group(1)) else m.group(0), s)
     s = re.sub(r"【([^】]*)】", lambda m: " " if _is_pure_noise_segment(m.group(1)) else f" {m.group(1).strip()} ", s)
     s = _PURE_NOISE_PHRASE_RE.sub(" ", s)
+    s = _REMIX_STRIP_PHRASE_RE.sub(" ", s)
     s = re.sub(r"(?i)(?:[\|\-–—\(\[]\s*)?\b(?:ep|album|mixtape|mini\s*album|playlist|tracklist)\b.*$", "", s)
     s = re.sub(r"[\"'“”„‟‘’＂＇]", "", s)
     s = re.sub(r"^\s*(?:track\s*#?\s*)?\d{1,2}\s*[\.\)\-:]\s+", "", s, flags=re.IGNORECASE)
@@ -303,6 +403,7 @@ def parse_track_metadata(
     raw_t = (raw_title or "").replace("\u3000", " ").strip()
     raw_a = (raw_artist or "").replace("\u3000", " ").strip()
     is_mv = bool(_MV_INDICATOR_RE.search(raw_t))
+    version_kind, explicit_tempo_scale, remix_producer = classify_track_version(raw_t, raw_a, ytdlp_meta=ytdlp_meta)
 
     ver_tags: Set[str] = set()
     for v_name, v_pat in _VERSION_PATTERNS_TOP:
@@ -311,8 +412,8 @@ def parse_track_metadata(
 
     # 1. Prioritize structured yt-dlp / YouTube Music metadata (track / artist / album) when valid
     if isinstance(ytdlp_meta, dict):
-        yt_track = str(ytdlp_meta.get("track") or "").strip()
-        yt_artist = str(ytdlp_meta.get("artist") or "").strip()
+        yt_track = str(ytdlp_meta.get("track") or ytdlp_meta.get("description_track") or "").strip()
+        yt_artist = str(ytdlp_meta.get("artist") or ytdlp_meta.get("description_artist") or "").strip()
         yt_album = str(ytdlp_meta.get("album") or "").strip()
         if yt_track and not _is_pure_noise_segment(yt_track):
             parsed_artists = split_artist_names(yt_artist) if yt_artist else []
@@ -328,6 +429,9 @@ def parse_track_metadata(
                 version_tags=ver_tags,
                 is_mv=is_mv,
                 from_structured_meta=True,
+                version_kind=version_kind,
+                explicit_tempo_scale=explicit_tempo_scale,
+                remix_producer=remix_producer,
             )
 
     if not raw_t:
@@ -338,6 +442,9 @@ def parse_track_metadata(
             label=ch_l,
             version_tags=ver_tags,
             is_mv=is_mv,
+            version_kind=version_kind,
+            explicit_tempo_scale=explicit_tempo_scale,
+            remix_producer=remix_producer,
         )
 
     ch_artist, ch_label = _clean_channel_artist(raw_a)
@@ -349,6 +456,15 @@ def parse_track_metadata(
         for m in re.findall(r"[「『《〈]([^」』》〉]{1,60})[」』》〉]", raw_t)
     ]
     cjk_quoted = [q for q in cjk_quoted if q]
+
+    # Split BEFORE stripping version parens so we know which segment originally carried '(Cukak Remix)' / '(Speed Up)' -> that segment is the SONG TITLE!
+    pre_segments = [p.strip() for p in re.split(r"\s*[|｜]\s*|\s+[-–—]\s+", raw_t) if p.strip()]
+    ver_attached_norms: Set[str] = set()
+    for ps in pre_segments:
+        if any(v_pat.search(ps) for _, v_pat in _VERSION_PATTERNS_TOP):
+            ps_clean = _strip_noise_from_segment(re.sub(r"[\(\[\{（［][^)\]\}）］]*[\)\]\}）］]", " ", ps))
+            if ps_clean:
+                ver_attached_norms.add(normalize_unicode_text(ps_clean))
 
     # Strip pure-noise parenthetical/bracketed tags BEFORE splitting so '(Official MV)' never pollutes segments,
     # while keeping non-noise parens like '(ft. Artist)' or '(Solo Version)'
@@ -450,6 +566,8 @@ def parse_track_metadata(
         artist_idx: Optional[int] = None
         title_idx: Optional[int] = None
 
+        ver_matches = [i for i, s in enumerate(content_segments) if normalize_unicode_text(s) in ver_attached_norms] if ver_attached_norms else []
+
         if cjk_q_norms:
             for i, s in enumerate(content_segments):
                 if normalize_unicode_text(s) in cjk_q_norms:
@@ -474,6 +592,22 @@ def parse_track_metadata(
                 if i != title_idx:
                     artist_idx = i
                     break
+        elif ver_matches:
+            # Segment that originally carried '(Cukak Remix)' / '(Speed Up)' / '(Slowed)' is the song title!
+            title_idx = ver_matches[0]
+            for i in range(len(content_segments)):
+                if i != title_idx:
+                    artist_idx = i
+                    break
+        elif (
+            saw_noise_segment
+            and len(content_segments) == 2
+            and len(content_segments[0].split()) >= 4
+            and len(content_segments[0].split()) >= len(content_segments[1].split()) + 2
+        ):
+            # Vietnamese YouTube MV/Remix convention: 'Long Song Title - Artist | Vinahouse Remix / OFFICIAL MV'
+            title_idx = 0
+            artist_idx = 1
         else:
             # Default standard convention: 'Artist - Song Title' (seg 0 = artist, seg 1 = title)
             artist_idx = 0
@@ -518,6 +652,9 @@ def parse_track_metadata(
         version_tags=ver_tags,
         is_mv=is_mv,
         from_structured_meta=False,
+        version_kind=version_kind,
+        explicit_tempo_scale=explicit_tempo_scale,
+        remix_producer=remix_producer,
     )
 
 
@@ -537,10 +674,13 @@ def score_candidate_duration(
     cand_dur: float,
     target_dur: float,
     is_mv: bool = False,
+    allow_remix_fallback: bool = False,
 ) -> Tuple[bool, float]:
     """
     Scores candidate duration alignment against GSMTC EndTime.
     Penalizes mismatches > 3-5s heavily (with wider tolerance for MVs with cinematic intro/outro).
+    When `allow_remix_fallback=True` (playing a Remix/Speed-Up/Slowed and matching standard original lyrics),
+    accepts realistic tempo/remix duration ratios (0.58x .. 1.72x) cleanly!
     Returns (is_acceptable: bool, score_delta: float).
     """
     t_dur = float(target_dur or 0.0)
@@ -553,6 +693,14 @@ def score_candidate_duration(
         return True, 320.0
     if diff <= 5.0:
         return True, 220.0
+
+    if allow_remix_fallback:
+        ratio = t_dur / max(1.0, c_dur)
+        if 0.72 <= ratio <= 1.38:
+            return True, 140.0
+        if 0.58 <= ratio <= 1.72:
+            return True, 30.0
+        return False, -600.0
 
     if is_mv:
         if diff <= 15.0:
@@ -577,10 +725,12 @@ def validate_lrc_last_timestamp(
     parsed_lines: List[Dict[str, Any]],
     target_dur: float,
     is_mv: bool = False,
+    allow_remix_fallback: bool = False,
 ) -> Tuple[bool, float]:
     """
     Verifies that the final LRC timestamp does not exceed the playing track's duration.
-    Allows small rounding tolerance (+3s) and trimmed-intro videos (t_first > 22s) that auto-intro can align.
+    Allows small rounding tolerance (+3s), trimmed-intro videos (t_first > 22s),
+    and tempo-stretched original LRCs when `allow_remix_fallback=True`.
     Returns (is_valid: bool, score_delta: float).
     """
     t_dur = float(target_dur or 0.0)
@@ -591,6 +741,9 @@ def validate_lrc_last_timestamp(
     t_last = float(parsed_lines[-1].get("time", 0.0))
     if t_last <= t_dur + 2.0:
         return True, 45.0
+    if allow_remix_fallback and t_last <= (t_dur * 1.52 + 12.0):
+        # Standard original LRC scaled for a faster Remix / Speed-Up fits cleanly once tempo_scale is applied
+        return True, 20.0
     if t_last <= t_dur + 5.5:
         return True, -90.0
     # Trimmed-intro video where vocals start late in studio LRC and span fits within video duration
@@ -609,6 +762,7 @@ def compute_candidate_confidence(
     artist_matched: bool,
     has_explicit_artist: bool,
     last_ts_ok: bool,
+    allow_remix_fallback: bool = False,
 ) -> float:
     """Computes a calibrated 0.0..1.0 confidence score for an automatic lyric match."""
     t_sim = fuzzy_text_similarity(parsed_track.title, res_title) / 100.0
@@ -631,12 +785,17 @@ def compute_candidate_confidence(
     else:
         conf += 0.16
 
+    remix_fb = bool(allow_remix_fallback or parsed_track.is_tempo_variant)
     if target_dur > 30.0 and cand_dur > 30.0:
         diff = abs(float(cand_dur) - float(target_dur))
+        ratio = float(target_dur) / max(1.0, float(cand_dur))
         if diff <= 3.0:
             conf += 0.16
         elif diff <= 5.0:
             conf += 0.11
+        elif remix_fb and (0.62 <= ratio <= 1.65):
+            # Remix/Speed-Up/Slowed matched to clean standard original song: do not penalize tempo duration delta
+            conf += 0.10
         elif diff <= 15.0 and parsed_track.is_mv:
             conf += 0.05
         elif diff > 20.0:
@@ -652,6 +811,245 @@ def compute_candidate_confidence(
         conf -= 0.35
 
     return round(max(0.0, min(1.0, conf)), 3)
+
+
+_DESC_SONG_RE = re.compile(
+    r"(?im)^\s*(?:original\s*song|bài\s*hát\s*gốc|bài\s*hát|song\s*name|song|track|music|nhạc\s*gốc)\s*[:：\-]\s*(.{2,100})$"
+)
+_DESC_ARTIST_RE = re.compile(
+    r"(?im)^\s*(?:original\s*artist|ca\s*sĩ|artist|singer|vocal|thể\s*hiện)\s*[:：\-]\s*(.{2,80})$"
+)
+_CAPTION_NOISE_RE = re.compile(
+    r"(?i)^[\[\(（【]?\s*(?:music|âm\s*nhạc|nhạc|applause|vỗ\s*tay|laughter|cười|\u266a+|\u266b+|\.\.\.)\s*[\]\)）】]?$"
+)
+_VTT_TS_RE = re.compile(r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[\.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[\.,](\d{1,3})")
+
+
+def extract_track_from_description(description: str) -> Tuple[str, str]:
+    """Extracts original (track, artist) credits from YouTube remix descriptions when present."""
+    if not description:
+        return "", ""
+    desc = str(description)[:3500]
+    track = ""
+    artist = ""
+    m_s = _DESC_SONG_RE.search(desc)
+    if m_s:
+        cand = _strip_noise_from_segment(m_s.group(1).strip())
+        if cand and len(cand) >= 2 and not re.match(r"(?i)^https?://", cand):
+            # Support 'Song - Artist' on the Song line itself
+            parts = [p.strip() for p in re.split(r"\s+[-–—|]\s+", cand) if p.strip()]
+            if len(parts) >= 2 and not is_record_label_or_channel(parts[1]):
+                track = parts[0]
+                artist = parts[1]
+            else:
+                track = cand
+    m_a = _DESC_ARTIST_RE.search(desc)
+    if m_a and not artist:
+        cand_a = _strip_noise_from_segment(m_a.group(1).strip())
+        if cand_a and not is_record_label_or_channel(cand_a) and not re.match(r"(?i)^https?://", cand_a):
+            artist = cand_a
+    return track, artist
+
+
+def extract_caption_opening_lines(raw_caption: str, max_sec: float = 55.0, max_lines: int = 10) -> List[Tuple[float, str]]:
+    """
+    Parses YouTube json3, WebVTT (.vtt), or plain opening subtitle text into [(start_sec, text), ...]
+    within the first `max_sec` seconds, removing [Music] / [Âm nhạc] noise and consecutive duplicates.
+    """
+    if not raw_caption or not str(raw_caption).strip():
+        return []
+    raw = str(raw_caption).strip()
+    out: List[Tuple[float, str]] = []
+
+    def _push(ts: float, txt: str):
+        if ts < 0.0 or ts > max_sec:
+            return
+        cleaned = re.sub(r"<[^>]+>", " ", txt or "")
+        cleaned = re.sub(r"\[(?:music|âm\s*nhạc|applause|laughter|\u266a+)\]", " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"[\u266a\u266b]+", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned or len(cleaned) < 4 or _CAPTION_NOISE_RE.match(cleaned):
+            return
+        if out and normalize_unicode_text(out[-1][1]) == normalize_unicode_text(cleaned):
+            return
+        out.append((round(float(ts), 2), cleaned))
+
+    # 1. Try YouTube JSON3 format
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            events = obj.get("events") if isinstance(obj, dict) else None
+            if isinstance(events, list):
+                for ev in events:
+                    if not isinstance(ev, dict):
+                        continue
+                    t_ms = ev.get("tStartMs")
+                    segs = ev.get("segs")
+                    if t_ms is None or not isinstance(segs, list):
+                        continue
+                    ts = float(t_ms) / 1000.0
+                    if ts > max_sec:
+                        break
+                    txt = "".join(str(s.get("utf8") or "") for s in segs if isinstance(s, dict))
+                    _push(ts, txt)
+                    if len(out) >= max_lines:
+                        break
+                return out
+        except Exception:
+            pass
+
+    # 2. Try WebVTT / SRT format
+    lines = raw.splitlines()
+    cur_ts: Optional[float] = None
+    cur_buf: List[str] = []
+    found_vtt = False
+    for ln in lines:
+        m = _VTT_TS_RE.search(ln)
+        if m:
+            found_vtt = True
+            if cur_ts is not None and cur_buf:
+                _push(cur_ts, " ".join(cur_buf))
+                if len(out) >= max_lines:
+                    return out
+            h = int(m.group(1) or 0)
+            mi = int(m.group(2))
+            se = int(m.group(3))
+            ms_s = m.group(4)
+            frac = int(ms_s) / (1000.0 if len(ms_s) == 3 else (10 ** len(ms_s)))
+            cur_ts = h * 3600.0 + mi * 60.0 + se + frac
+            cur_buf = []
+        elif found_vtt:
+            s = ln.strip()
+            if not s:
+                if cur_ts is not None and cur_buf:
+                    _push(cur_ts, " ".join(cur_buf))
+                    if len(out) >= max_lines:
+                        return out
+                cur_ts = None
+                cur_buf = []
+            elif not s.isdigit() and not s.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")):
+                cur_buf.append(s)
+    if found_vtt and cur_ts is not None and cur_buf and len(out) < max_lines:
+        _push(cur_ts, " ".join(cur_buf))
+        return out
+
+    # 3. Plain lines fallback (no timestamps -> synthetic indices)
+    if not found_vtt:
+        for i, ln in enumerate(lines[:max_lines]):
+            _push(float(i * 3.0), ln)
+    return out
+
+
+def match_opening_lyrics_to_lrc(
+    opening_lines: Sequence[Tuple[float, str]],
+    lrc_lines: Sequence[Dict[str, Any]],
+    search_window_lines: int = 28,
+) -> Tuple[float, List[Tuple[float, float]]]:
+    """
+    Matches opening heard/caption lyric phrases [(video_t, text), ...] against the opening lines
+    of a candidate synced LRC monotonically.
+    Returns (confidence_0_to_1, matched_anchor_pairs[(video_t, lrc_t), ...]).
+    """
+    if not opening_lines or not lrc_lines:
+        return 0.0, []
+
+    cand_slice = list(lrc_lines[:max(8, int(search_window_lines))])
+    anchors: List[Tuple[float, float]] = []
+    scores: List[float] = []
+    min_lrc_idx = 0
+
+    for vid_t, phrase in opening_lines:
+        norm_p = normalize_unicode_text(phrase)
+        if len(norm_p) < 6:
+            continue
+        best_sim = 0.0
+        best_idx = -1
+        for idx in range(min_lrc_idx, len(cand_slice)):
+            lrc_txt = str(cand_slice[idx].get("text") or "").strip()
+            if not lrc_txt:
+                continue
+            sim = fuzzy_text_similarity(phrase, lrc_txt) / 100.0
+            # Also check adjacent pair concatenation (captions often merge 2 short LRC lines)
+            if idx + 1 < len(cand_slice):
+                merged = f"{lrc_txt} {cand_slice[idx + 1].get('text') or ''}".strip()
+                sim = max(sim, fuzzy_text_similarity(phrase, merged) / 100.0)
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+        if best_idx >= 0 and best_sim >= 0.56:
+            lrc_t = float(cand_slice[best_idx].get("time", 0.0) or 0.0)
+            anchors.append((round(float(vid_t), 2), round(lrc_t, 2)))
+            scores.append(best_sim)
+            min_lrc_idx = best_idx
+
+    if not scores:
+        return 0.0, []
+
+    avg_sim = sum(scores) / len(scores)
+    coverage = len(scores) / max(1.0, min(5.0, float(len(opening_lines))))
+    # Require either >= 2 matched lines OR 1 very long high-similarity line
+    if len(scores) == 1 and avg_sim < 0.78:
+        return round(avg_sim * 0.45, 3), anchors
+    combined = min(1.0, 0.62 * avg_sim + 0.38 * min(1.0, coverage))
+    return round(combined, 3), anchors
+
+
+def fetch_youtube_opening_lines(
+    video_id: str = "",
+    caption_url: str = "",
+    timeout: float = 4.0,
+) -> List[Tuple[float, str]]:
+    """
+    Fetches opening sung caption lines [(start_sec, text), ...] for a YouTube video.
+    Uses a pre-resolved `caption_url` if available; otherwise resolves caption tracks lightly via yt-dlp.
+    """
+    url = (caption_url or "").strip()
+    if not url and video_id and len(video_id) == 11:
+        try:
+            import yt_dlp
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "socket_timeout": min(6, int(max(3, timeout))),
+                "extract_flat": False,
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+            if isinstance(info, dict):
+                for bucket in (info.get("subtitles"), info.get("automatic_captions")):
+                    if url or not isinstance(bucket, dict):
+                        break
+                    pref = ("vi", "vi-orig", "en", "en-orig", "ja", "ko", "zh-Hans", "zh-Hant")
+                    order = [k for k in pref if k in bucket] + [k for k in bucket.keys() if k not in pref]
+                    for lg in order:
+                        entries = bucket.get(lg)
+                        if not isinstance(entries, list):
+                            continue
+                        for fmt_p in ("json3", "vtt", "srv3"):
+                            for ent in entries:
+                                if isinstance(ent, dict) and ent.get("ext") == fmt_p and ent.get("url"):
+                                    url = str(ent["url"])
+                                    break
+                            if url:
+                                break
+                        if url:
+                            break
+        except Exception:
+            url = ""
+    if not url:
+        return []
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=timeout,
+        )
+        if resp.status_code == 200 and resp.text:
+            return extract_caption_opening_lines(resp.text, max_sec=55.0, max_lines=10)
+    except Exception:
+        pass
+    return []
 
 
 def build_candidate_preview(parsed_lines: List[Dict[str, Any]], max_lines: int = 4) -> str:
@@ -1007,10 +1405,10 @@ class LyricsProvider:
         ("piano", re.compile(r'(?i)\bpiano(?:\s+ver(?:sion)?)?\b')),
         ("live", re.compile(r'(?i)\blive\b')),
         ("lofi", re.compile(r'(?i)\blo-?fi\b')),
-        ("remix", re.compile(r'(?i)\b(remix|bootleg|cukak|vinahouse|edm|house|mashup|drill)\b')),
+        ("remix", re.compile(r'(?i)(?:\b(?:remix|rmx|bootleg|cukak|orinn|vinahouse|edm|house|mashup|drill|nonstop|bass\s*boost(?:ed)?)\b|nhạc\s*remix|bản\s*remix|nhạc\s*sàn)')),
         ("cover", re.compile(r'(?i)\bcover\b')),
         ("demo", re.compile(r'(?i)\bdemo\b')),
-        ("speed", re.compile(r'(?i)\b(speed\s*up|sped\s*up|slowed|reverb)\b')),
+        ("speed", re.compile(r'(?i)(?:\b(?:speed\s*up|sped\s*up|nightcore|slowed|daycore|reverb)\b|tăng\s*tốc|làm\s*chậm|\b(?:0\.[6-9]\d?|1\.[0-5]\d?)\s*x\b)')),
         ("unplugged", re.compile(r'(?i)\bunplugged\b')),
     )
 
@@ -1025,22 +1423,27 @@ class LyricsProvider:
 
     def _version_match_score(self, req_title: str, cand_title: str) -> float:
         """
-        Scores alignment of version tags (Solo Version, Acoustic, Remix, Lofi, Live, Demo, etc.)
-        so 'Forget Me Now (Solo Version)' always prefers Solo Version over Duet/Remix!
+        Scores alignment of version tags (Solo Version, Acoustic, Remix, Lofi, Live, Demo, etc.).
+        For Remix / Speed-Up / Slowed requests, standard clean original lyrics are welcomed
+        (not penalized!) because remixes rarely have their own synced LRC on ZingMP3/LRCLIB.
         """
         req_tags = self._extract_version_tags(req_title)
         cand_tags = self._extract_version_tags(cand_title)
         score = 0.0
+        req_is_tempo_var = bool(req_tags & {"remix", "speed"})
 
         for t in req_tags:
             if t in cand_tags:
                 score += 220.0
+            elif t in ("remix", "speed") and not cand_tags:
+                # Standard original track matched for a Remix / Speed-Up / Slowed -> encourage cleanly!
+                score += 60.0
             else:
                 score -= 80.0
 
         for t in cand_tags:
             if t not in req_tags:
-                score -= 120.0
+                score -= 140.0 if (req_is_tempo_var and t in ("acoustic", "piano", "live", "cover", "lofi")) else 120.0
 
         # Fine-grained Demo 1 vs Demo 2 alignment
         if "demo" in req_tags:
@@ -1656,13 +2059,17 @@ class LyricsProvider:
         # Version tag alignment (Solo Version, Acoustic, Live, Lofi, Remix, Demo...)
         score += self._version_match_score(req_title, res_title)
 
-        # Strict duration alignment (penalizes >3-5s heavily, wider grace for MVs with cinematic intro/outro)
-        _, dur_delta = score_candidate_duration(item_dur, target_dur, is_mv=pt.is_mv)
+        # Strict duration alignment (wider grace for MVs and tempo-adapted Remix -> Original matches)
+        _, dur_delta = score_candidate_duration(
+            item_dur, target_dur, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+        )
         score += dur_delta
 
         # Last LRC timestamp validation against track duration
         if has_real_sync and parsed_lines:
-            _, ts_delta = validate_lrc_last_timestamp(parsed_lines, target_dur, is_mv=pt.is_mv)
+            _, ts_delta = validate_lrc_last_timestamp(
+                parsed_lines, target_dur, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+            )
             score += ts_delta
 
         # Anti-fragmentation & line completeness score
@@ -1990,7 +2397,7 @@ class LyricsProvider:
         else:
             zing_weak_fallback = None
             zing_dur_mismatch_fallback = None
-            zing_max_fast_diff = 15.0 if parsed.is_mv else 6.0
+            zing_max_fast_diff = 90.0 if parsed.is_tempo_variant else (15.0 if parsed.is_mv else 6.0)
             for cand in candidates[:3]:
                 z_res = self._fetch_zingmp3_search(
                     cand,
@@ -2056,7 +2463,9 @@ class LyricsProvider:
             if conf <= 0.0:
                 art_ok = bool(data.get("_artist_matched", False))
                 _, has_exp_art, _ = self._check_artist_match(title, clean_a, data.get("title", ""), data.get("artist", ""))
-                ts_ok, _ = validate_lrc_last_timestamp(data.get("lines") or [], duration, is_mv=parsed.is_mv)
+                ts_ok, _ = validate_lrc_last_timestamp(
+                    data.get("lines") or [], duration, is_mv=parsed.is_mv, allow_remix_fallback=parsed.is_tempo_variant
+                )
                 conf = compute_candidate_confidence(
                     parsed,
                     data.get("title", ""),
@@ -2067,6 +2476,7 @@ class LyricsProvider:
                     art_ok,
                     has_exp_art,
                     ts_ok,
+                    allow_remix_fallback=parsed.is_tempo_variant,
                 )
 
             if conf < CONFIDENCE_THRESHOLD:
@@ -2081,6 +2491,8 @@ class LyricsProvider:
                     "confidence": conf,
                     "parsed_title": parsed.title,
                     "parsed_artists": list(parsed.artists),
+                    "version_kind": parsed.version_kind,
+                    "explicit_tempo_scale": parsed.explicit_tempo_scale,
                     "candidates": top_5,
                     "lines": [],
                 }
@@ -2090,13 +2502,18 @@ class LyricsProvider:
             data["confidence"] = conf
             data["parsed_title"] = parsed.title
             data["parsed_artists"] = list(parsed.artists)
+            data["version_kind"] = parsed.version_kind
+            data["explicit_tempo_scale"] = parsed.explicit_tempo_scale
+            cand_tags = self._extract_version_tags(str(data.get("title") or ""))
+            data["remix_matched_original"] = bool(parsed.is_tempo_variant and not (cand_tags & {"remix", "speed"}))
             data["candidates"] = top_5
             if video_id:
                 data["video_id"] = video_id
             if duration > 30.0:
                 data["track_duration"] = round(float(duration), 1)
                 data["_best_dur_checked"] = True
-            self._apply_auto_intro_offset(data, duration)
+            if not parsed.is_tempo_variant:
+                self._apply_auto_intro_offset(data, duration)
             if self.cache:
                 # Save clean copy (omit heavy duplicate candidate lines from disk JSON)
                 cache_copy = dict(data)
@@ -2165,7 +2582,9 @@ class LyricsProvider:
                         if self._is_wrong_artist_mismatch(req_title, req_artist, res_title, artists, duration, sug_dur):
                             continue
 
-                        dur_ok, dur_delta = score_candidate_duration(sug_dur, duration, is_mv=pt.is_mv)
+                        dur_ok, dur_delta = score_candidate_duration(
+                            sug_dur, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                        )
                         if not dur_ok:
                             continue
 
@@ -2202,7 +2621,9 @@ class LyricsProvider:
                         lrc_text = l_resp.content.decode("utf-8", errors="replace").lstrip("\ufeff")
                         parsed_lines = self.parse_lrc(lrc_text)
                         if parsed_lines and self._is_lyric_script_compatible(req_title, parsed_lines, artist_matched=is_art_match):
-                            ts_ok, _ = validate_lrc_last_timestamp(parsed_lines, duration, is_mv=pt.is_mv)
+                            ts_ok, _ = validate_lrc_last_timestamp(
+                                parsed_lines, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                            )
                             if not ts_ok:
                                 continue
                             sc = self._score_lyric_lines(
@@ -2210,7 +2631,8 @@ class LyricsProvider:
                                 req_title, req_artist, res_title, artists, parsed_track=pt
                             )
                             conf = compute_candidate_confidence(
-                                pt, res_title, artists, sug_dur, duration, True, is_art_match, has_exp_art, ts_ok
+                                pt, res_title, artists, sug_dur, duration, True, is_art_match, has_exp_art, ts_ok,
+                                allow_remix_fallback=pt.is_tempo_variant,
                             )
                             entry = {
                                 "title": res_title,
@@ -2252,13 +2674,14 @@ class LyricsProvider:
             params: Dict[str, Any] = {"track_name": title}
             if artist:
                 params["artist_name"] = artist
-            if duration and duration > 30.0:
+            # Skip strict duration param on Remix / Speed-Up / Slowed so LRCLIB returns the clean standard original!
+            if duration and duration > 30.0 and not pt.is_tempo_variant:
                 params["duration"] = int(round(float(duration)))
 
             url = f"https://lrclib.net/api/get?{urllib.parse.urlencode(params)}"
             resp = requests.get(url, headers=self.headers, timeout=5)
             # For Official MVs (where intro/outro makes duration differ from studio), retry once without duration on 404
-            if resp.status_code == 404 and "duration" in params and pt.is_mv:
+            if resp.status_code == 404 and "duration" in params and (pt.is_mv or pt.is_tempo_variant):
                 params.pop("duration", None)
                 url = f"https://lrclib.net/api/get?{urllib.parse.urlencode(params)}"
                 resp = requests.get(url, headers=self.headers, timeout=5)
@@ -2276,21 +2699,26 @@ class LyricsProvider:
                     return None, None
                 if self._is_wrong_artist_mismatch(check_t, artist, res_t, res_a, duration, res_dur):
                     return None, None
-                dur_ok, _ = score_candidate_duration(res_dur, duration, is_mv=pt.is_mv)
+                dur_ok, _ = score_candidate_duration(
+                    res_dur, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                )
                 if not dur_ok:
                     return None, None
                 ex_art_ok, has_exp_art, _ = self._check_artist_match(check_t, artist, res_t, res_a)
                 if synced:
                     parsed_lines = self.parse_lrc(synced, duration=dur_val)
                     if parsed_lines and self._is_lyric_script_compatible(check_t, parsed_lines, artist_matched=ex_art_ok):
-                        ts_ok, _ = validate_lrc_last_timestamp(parsed_lines, duration, is_mv=pt.is_mv)
+                        ts_ok, _ = validate_lrc_last_timestamp(
+                            parsed_lines, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                        )
                         if ts_ok:
                             sc = self._score_lyric_lines(
                                 parsed_lines, True, res_dur, duration,
                                 check_t, artist, res_t, res_a, parsed_track=pt
                             )
                             conf = compute_candidate_confidence(
-                                pt, res_t, res_a, res_dur, duration, True, ex_art_ok, has_exp_art, ts_ok
+                                pt, res_t, res_a, res_dur, duration, True, ex_art_ok, has_exp_art, ts_ok,
+                                allow_remix_fallback=pt.is_tempo_variant,
                             )
                             synced_dict = {
                                 "title": res_t,
@@ -2307,7 +2735,7 @@ class LyricsProvider:
                             }
                             if collector is not None:
                                 collector.append(synced_dict)
-                            if duration > 30.0 and res_dur > 30.0 and abs(res_dur - duration) > 6.0:
+                            if (not pt.is_tempo_variant) and duration > 30.0 and res_dur > 30.0 and abs(res_dur - duration) > 6.0:
                                 return None, synced_dict
                             return synced_dict, None
                 if plain:
@@ -2371,7 +2799,9 @@ class LyricsProvider:
                             continue
                         if self._is_wrong_artist_mismatch(req_title, req_artist, res_t, res_a, duration, item_dur):
                             continue
-                        dur_ok, _ = score_candidate_duration(item_dur, duration, is_mv=pt.is_mv)
+                        dur_ok, _ = score_candidate_duration(
+                            item_dur, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                        )
                         if not dur_ok:
                             continue
 
@@ -2382,7 +2812,9 @@ class LyricsProvider:
                         if synced:
                             parsed_lines = self.parse_lrc(synced, duration=dur_for_parse)
                             if parsed_lines and self._is_lyric_script_compatible(req_title, parsed_lines, artist_matched=art_ok):
-                                ts_ok, _ = validate_lrc_last_timestamp(parsed_lines, duration, is_mv=pt.is_mv)
+                                ts_ok, _ = validate_lrc_last_timestamp(
+                                    parsed_lines, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                                )
                                 if not ts_ok:
                                     continue
                                 sc = self._score_lyric_lines(
@@ -2390,7 +2822,8 @@ class LyricsProvider:
                                     req_title, req_artist, res_t, res_a, parsed_track=pt
                                 )
                                 conf = compute_candidate_confidence(
-                                    pt, res_t, res_a, item_dur, duration, True, art_ok, has_exp_art, ts_ok
+                                    pt, res_t, res_a, item_dur, duration, True, art_ok, has_exp_art, ts_ok,
+                                    allow_remix_fallback=pt.is_tempo_variant,
                                 )
                                 cand_entry = {
                                     "title": res_t,
@@ -2491,7 +2924,9 @@ class LyricsProvider:
                     item_dur = float((song.get("dt") or song.get("duration") or 0) / 1000.0)
                     if self._is_wrong_artist_mismatch(req_title, req_artist, song_name, artists, duration, item_dur):
                         continue
-                    dur_ok, dur_delta = score_candidate_duration(item_dur, duration, is_mv=pt.is_mv)
+                    dur_ok, dur_delta = score_candidate_duration(
+                        item_dur, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                    )
                     if not dur_ok:
                         continue
 
@@ -2515,7 +2950,9 @@ class LyricsProvider:
                             dur_for_parse = duration if (duration and duration > 30.0) else (item_dur or 210.0)
                             parsed_lines = self.parse_lrc(lrc_text, duration=dur_for_parse)
                             if parsed_lines and len(parsed_lines) >= 5 and self._is_lyric_script_compatible(req_title, parsed_lines, artist_matched=art_ok):
-                                ts_ok, _ = validate_lrc_last_timestamp(parsed_lines, duration, is_mv=pt.is_mv)
+                                ts_ok, _ = validate_lrc_last_timestamp(
+                                    parsed_lines, duration, is_mv=pt.is_mv, allow_remix_fallback=pt.is_tempo_variant
+                                )
                                 if not ts_ok:
                                     continue
                                 sc = self._score_lyric_lines(
@@ -2523,7 +2960,8 @@ class LyricsProvider:
                                     req_title, req_artist, song_name, artists, parsed_track=pt
                                 )
                                 conf = compute_candidate_confidence(
-                                    pt, song_name, artists, item_dur, duration, True, art_ok, has_exp_art, ts_ok
+                                    pt, song_name, artists, item_dur, duration, True, art_ok, has_exp_art, ts_ok,
+                                    allow_remix_fallback=pt.is_tempo_variant,
                                 )
                                 ne_entry = {
                                     "title": song_name,
@@ -2549,6 +2987,150 @@ class LyricsProvider:
         except Exception as e:
             print(f"[NetEase Error] {e}")
         return None
+
+    def identify_by_opening_lyrics(
+        self,
+        opening_lines: Sequence[Tuple[float, str]],
+        duration: float = 0.0,
+        is_remix: bool = False,
+        version_kind: str = "original",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Identifies the standard original song & synced LRC directly from heard/extracted opening lyric lines
+        [(video_t, text), ...]. Also returns exact matched `caption_anchors` [(video_t, lrc_t), ...]
+        so RemixSyncEngine can immediately fit tempo_scale and intro offset!
+        """
+        if not opening_lines:
+            return None
+
+        # Pick up to 3 informative opening lyric phrases (>= 10 chars, >= 3 words)
+        phrases = []
+        seen_p = set()
+        for _t, txt in opening_lines:
+            clean_p = re.sub(r"\s+", " ", (txt or "")).strip()
+            norm_p = normalize_unicode_text(clean_p)
+            if len(norm_p) >= 10 and (len(norm_p.split()) >= 3 or self._has_intl_script(clean_p)):
+                if norm_p not in seen_p:
+                    seen_p.add(norm_p)
+                    phrases.append(clean_p[:80])
+            if len(phrases) >= 3:
+                break
+        if not phrases:
+            return None
+
+        best_entry: Optional[Dict[str, Any]] = None
+        best_score = 0.0
+        seen_ids: Set[str] = set()
+
+        def _evaluate_candidate(title_c: str, artist_c: str, src_dur: float, lrc_text: str, source_name: str):
+            nonlocal best_entry, best_score
+            if not lrc_text or "[" not in lrc_text:
+                return
+            parsed_lines = self.parse_lrc(lrc_text, duration=src_dur or duration or 210.0)
+            if not parsed_lines or len(parsed_lines) < 5:
+                return
+            match_sc, anchors = match_opening_lyrics_to_lrc(opening_lines, parsed_lines)
+            if match_sc < 0.56 or not anchors:
+                return
+            # Slight bonus for clean standard originals (non-remix LRC) and realistic duration ratio
+            bonus = 0.0
+            if not (self._extract_version_tags(title_c) & {"remix", "speed", "cover", "live"}):
+                bonus += 0.05
+            if duration > 30.0 and src_dur > 30.0:
+                ratio = duration / src_dur
+                if 0.62 <= ratio <= 1.65:
+                    bonus += 0.05
+            total_sc = match_sc + bonus
+            if total_sc > best_score:
+                best_score = total_sc
+                vk = version_kind if version_kind != "original" else ("remix" if is_remix else "original")
+                best_entry = {
+                    "title": title_c,
+                    "artist": artist_c,
+                    "synced": True,
+                    "has_real_timestamps": True,
+                    "source_duration": round(float(src_dur), 1) if src_dur > 0 else 0.0,
+                    "track_duration": round(float(duration), 1) if duration > 0 else 0.0,
+                    "lines": parsed_lines,
+                    "raw_lrc": lrc_text,
+                    "source": f"{source_name} (Opening Lyrics)",
+                    "confidence": round(min(0.98, match_sc), 3),
+                    "identified_by_opening_lyrics": True,
+                    "caption_anchors": anchors,
+                    "version_kind": vk,
+                    "remix_matched_original": bool(vk != "original"),
+                }
+
+        # 1. Search LRCLIB with opening lyric phrases
+        for phrase in phrases[:3]:
+            try:
+                url = f"https://lrclib.net/api/search?q={urllib.parse.quote(phrase)}"
+                resp = requests.get(url, headers=self.headers, timeout=5)
+                if resp.status_code != 200:
+                    continue
+                items = resp.json()
+                if not isinstance(items, list):
+                    continue
+                for item in items[:8]:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = f"lrc_{item.get('id')}"
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    synced = (item.get("syncedLyrics") or "").strip()
+                    if synced:
+                        _evaluate_candidate(
+                            str(item.get("trackName") or ""),
+                            str(item.get("artistName") or ""),
+                            float(item.get("duration") or 0.0),
+                            synced,
+                            "LRCLIB",
+                        )
+            except Exception:
+                continue
+            if best_score >= 0.85:
+                break
+
+        # 2. Search ZingMP3 if still not strongly matched (great for Vietnamese opening lyrics!)
+        if best_score < 0.78:
+            for phrase in phrases[:2]:
+                try:
+                    url = f"https://ac.zingmp3.vn/v1/web/ac-suggestions?query={urllib.parse.quote(phrase)}"
+                    resp = requests.get(url, headers=self.headers, timeout=5)
+                    if resp.status_code != 200:
+                        continue
+                    items = resp.json().get("data", {}).get("items", [])
+                    checked = 0
+                    for item in items:
+                        for sug in item.get("suggestions", []):
+                            if sug.get("type") != 1:
+                                continue
+                            lyric_url = (sug.get("lyricLink") or "").strip()
+                            sid = f"zmp3_{sug.get('id')}"
+                            if not lyric_url or sid in seen_ids:
+                                continue
+                            seen_ids.add(sid)
+                            checked += 1
+                            l_resp = requests.get(lyric_url, headers=self.headers, timeout=4)
+                            if l_resp.status_code == 200 and l_resp.content:
+                                lrc_txt = l_resp.content.decode("utf-8", errors="replace").lstrip("\ufeff")
+                                artists = ", ".join(a.get("name", "") for a in (sug.get("artists") or []) if a.get("name"))
+                                _evaluate_candidate(
+                                    str(sug.get("title") or ""),
+                                    artists,
+                                    float(sug.get("duration") or 0.0),
+                                    lrc_txt,
+                                    "ZingMP3",
+                                )
+                            if checked >= 3 or best_score >= 0.85:
+                                break
+                        if checked >= 3 or best_score >= 0.85:
+                            break
+                except Exception:
+                    continue
+
+        return best_entry
 
     def search_custom(self, query: str):
         """Returns verified, well-ranked lyric candidates (with non-empty lyrics) from ZingMP3, LRCLIB, and NetEase."""

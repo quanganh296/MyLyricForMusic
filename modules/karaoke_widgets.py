@@ -1,6 +1,7 @@
 import math
 import re
-from typing import Any, Dict, List, Tuple
+import time
+from typing import Any, Dict, List, Optional, Tuple
 from modules.qt_compat import (
     QWidget, QLabel, QPushButton, QMenu, Qt, Signal, QTimer,
     QPainter, QPainterPath, QColor, QFont, QFontMetrics,
@@ -104,16 +105,59 @@ def build_karaoke_word_schedule(lines: list, idx: int) -> list:
     ]
 
 
+_RGBA_CSS_RE = re.compile(
+    r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)",
+    re.IGNORECASE,
+)
+
+
+def parse_css_color(spec: str, fallback: str = "#ffffff") -> QColor:
+    """Parses hex ('#7dd3fc') or CSS 'rgba(255, 255, 255, 0.78)' into a valid QColor."""
+    s = (spec or "").strip()
+    if s:
+        m = _RGBA_CSS_RE.fullmatch(s)
+        if m:
+            r = max(0, min(255, int(m.group(1))))
+            g = max(0, min(255, int(m.group(2))))
+            b = max(0, min(255, int(m.group(3))))
+            a_raw = m.group(4)
+            if a_raw is not None:
+                a_f = float(a_raw)
+                a = int(round(a_f * 255.0)) if a_f <= 1.0 else int(round(a_f))
+                a = max(0, min(255, a))
+            else:
+                a = 255
+            return QColor(r, g, b, a)
+        c = QColor(s)
+        if c.isValid():
+            return c
+    fb = QColor(fallback)
+    return fb if fb.isValid() else QColor("#ffffff")
+
+
+def lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
+    """Linearly interpolates two QColors (RGBA) with clamping."""
+    p = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * p)),
+        int(round(c1.green() + (c2.green() - c1.green()) * p)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * p)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * p)),
+    )
+
+
 class OutlinedLyricLabel(QLabel):
     """
     Lightweight custom-painted QLabel adding a crisp dark outline + subtle shadow around lyric text
-    so lyrics stay 100% legible over bright white webpages, text editors, and colorful videos
-    without the heavy CPU cost of QGraphicsDropShadowEffect.
+    plus zero-layout-thrash GPU-friendly scale, opacity & color-crossfade animation transforms.
     """
 
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
         self._outline_alpha = 185
+        self._anim_scale: float = 1.0
+        self._anim_alpha: float = 1.0
+        self._anim_color: Optional[QColor] = None
 
     def set_outline_alpha(self, alpha: int) -> None:
         a = max(0, min(255, int(alpha)))
@@ -121,16 +165,52 @@ class OutlinedLyricLabel(QLabel):
             self._outline_alpha = a
             self.update()
 
+    def set_anim_state(
+        self,
+        scale: float = 1.0,
+        alpha: float = 1.0,
+        color_override: Optional[QColor] = None,
+    ) -> None:
+        sc = max(0.5, min(1.5, float(scale)))
+        al = max(0.0, min(1.0, float(alpha)))
+        col_changed = (
+            (color_override is None) != (self._anim_color is None)
+            or (color_override is not None and self._anim_color is not None and color_override != self._anim_color)
+        )
+        if abs(sc - self._anim_scale) > 0.001 or abs(al - self._anim_alpha) > 0.002 or col_changed:
+            self._anim_scale = sc
+            self._anim_alpha = al
+            self._anim_color = QColor(color_override) if color_override is not None else None
+            self.update()
+
+    def reset_anim_state(self) -> None:
+        self.set_anim_state(scale=1.0, alpha=1.0, color_override=None)
+
     def paintEvent(self, event):
         txt = self.text()
-        if not txt:
+        if not txt or self._anim_alpha <= 0.005:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.setFont(self.font())
 
+        if self._anim_alpha < 0.998:
+            painter.setOpacity(self._anim_alpha)
+
         al = self.alignment()
+        if abs(self._anim_scale - 1.0) > 0.001:
+            if al & Qt.AlignmentFlag.AlignHCenter:
+                px = self.width() * 0.5
+            elif al & Qt.AlignmentFlag.AlignRight:
+                px = float(self.width())
+            else:
+                px = 0.0
+            py = self.height() * 0.5
+            painter.translate(px, py)
+            painter.scale(self._anim_scale, self._anim_scale)
+            painter.translate(-px, -py)
+
         flags = int(al.value) if hasattr(al, "value") else int(al)
         if self.wordWrap():
             ww = Qt.TextFlag.TextWordWrap
@@ -143,12 +223,199 @@ class OutlinedLyricLabel(QLabel):
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)):
                 painter.drawText(rect.translated(dx, dy), flags, txt)
 
-        fg = self.palette().color(self.foregroundRole())
-        if not fg.isValid() or fg.alpha() == 0:
-            fg = QColor("#ffffff")
+        if self._anim_color is not None and self._anim_color.isValid():
+            fg = self._anim_color
+        else:
+            fg = self.palette().color(self.foregroundRole())
+            if not fg.isValid() or fg.alpha() == 0:
+                fg = QColor("#ffffff")
         painter.setPen(fg)
         painter.drawText(rect, flags, txt)
         painter.end()
+
+
+class LyricAnimatedViewport(QWidget):
+    """
+    Smooth 60-FPS Apple-Music-style lyric transition viewport:
+    - Glides the entire lyric stack smoothly upward on line change via inner content container
+      (zero clipping of individual lines and zero layout thrashing).
+    - Old active line (lbl_prev) smoothly shrinks back to normal size (1.18x -> 1.00x) and dims
+      from highlight color to soft muted color while gliding up.
+    - New active line (lbl_active / karaoke_widget) smoothly glides up and zooms in (0.80x -> 1.00x)
+      while brightening into the active highlight color.
+    - Upcoming lines (lbl_next / lbl_next2) glide smoothly upward while keeping normal size (1.00x)
+      and soft muted color waiting for their turn.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.content = QWidget(self)
+        self.content.setMouseTracking(True)
+        self.content.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.content.setStyleSheet("background: transparent;")
+
+        self._widgets: Dict[str, Any] = {}
+        self._animating: bool = False
+        self._direction: int = 1
+        self._start_mono: float = 0.0
+        self._duration_sec: float = 0.36
+        self._start_slide_y: float = 0.0
+        self._slide_y: float = 0.0
+        self._col_hi = QColor("#7dd3fc")
+        self._col_sub = QColor(255, 255, 255, 198)
+        self._col_far = QColor(255, 255, 255, 108)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    def bind_lyric_widgets(
+        self,
+        lbl_prev2=None,
+        lbl_prev=None,
+        lbl_active=None,
+        karaoke_widget=None,
+        lbl_romaji=None,
+        lbl_trans=None,
+        lbl_next=None,
+        lbl_next2=None,
+    ) -> None:
+        self._widgets = {
+            "prev2": lbl_prev2,
+            "prev": lbl_prev,
+            "active": lbl_active,
+            "karaoke": karaoke_widget,
+            "romaji": lbl_romaji,
+            "trans": lbl_trans,
+            "next": lbl_next,
+            "next2": lbl_next2,
+        }
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.content.setGeometry(0, int(round(self._slide_y)), self.width(), self.height())
+
+    def is_animating(self) -> bool:
+        return self._animating
+
+    def stop_animation(self, reset: bool = True) -> None:
+        self._timer.stop()
+        self._animating = False
+        if reset:
+            self._slide_y = 0.0
+            self.content.move(0, 0)
+            for key, w in self._widgets.items():
+                if w is not None and hasattr(w, "reset_anim_state"):
+                    w.reset_anim_state()
+
+    def trigger_transition(
+        self,
+        direction: int = 1,
+        color_hi: str = "#7dd3fc",
+        color_sub: str = "rgba(255, 255, 255, 0.78)",
+        color_far: str = "rgba(255, 255, 255, 0.42)",
+        dock_mode: bool = False,
+        animate: bool = True,
+    ) -> None:
+        """Starts a silky ~360ms transition animation on lyric line switch."""
+        if not animate:
+            self.stop_animation(reset=True)
+            return
+
+        self._direction = -1 if direction < 0 else 1
+        self._col_hi = parse_css_color(color_hi, "#7dd3fc")
+        self._col_sub = parse_css_color(color_sub, "rgba(255, 255, 255, 0.78)")
+        self._col_far = parse_css_color(color_far, "rgba(255, 255, 255, 0.42)")
+        self._duration_sec = 0.26 if dock_mode else 0.36
+        travel = 14.0 if dock_mode else min(30.0, max(18.0, self.height() * 0.11))
+        self._start_slide_y = travel if self._direction > 0 else -travel
+        self._start_mono = time.monotonic()
+        self._animating = True
+        self._apply_progress(0.0)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _apply_progress(self, raw_t: float) -> None:
+        t = max(0.0, min(1.0, float(raw_t)))
+        # OutCubic deceleration: crisp takeoff, velvety smooth landing
+        ease = 1.0 - (1.0 - t) ** 3
+
+        self._slide_y = self._start_slide_y * (1.0 - ease)
+        self.content.move(0, int(round(self._slide_y)))
+
+        lbl_prev2 = self._widgets.get("prev2")
+        lbl_prev = self._widgets.get("prev")
+        lbl_active = self._widgets.get("active")
+        karaoke = self._widgets.get("karaoke")
+        lbl_romaji = self._widgets.get("romaji")
+        lbl_trans = self._widgets.get("trans")
+        lbl_next = self._widgets.get("next")
+        lbl_next2 = self._widgets.get("next2")
+
+        if self._direction > 0:
+            # Forward:
+            # - Old active line (now in lbl_prev) shrinks back to normal size (1.18 -> 1.0) & dims highlight -> muted
+            if lbl_prev is not None:
+                prev_scale = 1.18 - 0.18 * ease
+                prev_col = lerp_color(self._col_hi, self._col_sub, ease)
+                lbl_prev.set_anim_state(scale=prev_scale, alpha=1.0, color_override=prev_col)
+            if lbl_prev2 is not None:
+                p2_col = lerp_color(self._col_sub, self._col_far, ease)
+                lbl_prev2.set_anim_state(scale=1.0, alpha=1.0, color_override=p2_col)
+            # - New active line glides up and zooms in (0.80 -> 1.0) while brightening muted -> highlight
+            act_scale = 0.80 + 0.20 * ease
+            act_alpha = 0.72 + 0.28 * ease
+            act_col = lerp_color(self._col_sub, self._col_hi, ease)
+            if lbl_active is not None:
+                lbl_active.set_anim_state(scale=act_scale, alpha=act_alpha, color_override=act_col)
+            if karaoke is not None:
+                karaoke.set_anim_state(scale=act_scale, alpha=act_alpha)
+            # - Romaji & translation glide smoothly with soft fade-in
+            sub_alpha = 0.28 + 0.72 * ease
+            if lbl_romaji is not None:
+                lbl_romaji.set_anim_state(scale=1.0, alpha=sub_alpha, color_override=None)
+            if lbl_trans is not None:
+                lbl_trans.set_anim_state(scale=1.0, alpha=sub_alpha, color_override=None)
+            # - Upcoming lines glide up keeping NORMAL size (1.0) and SOFT muted color waiting their turn
+            if lbl_next is not None:
+                next_alpha = 0.55 + 0.45 * ease
+                lbl_next.set_anim_state(scale=1.0, alpha=next_alpha, color_override=None)
+            if lbl_next2 is not None:
+                lbl_next2.set_anim_state(scale=1.0, alpha=ease, color_override=None)
+        else:
+            # Backward jump / seek: reverse vertical slide, gently scale new active in
+            if lbl_prev is not None:
+                lbl_prev.set_anim_state(scale=1.0, alpha=0.55 + 0.45 * ease, color_override=None)
+            if lbl_prev2 is not None:
+                lbl_prev2.set_anim_state(scale=1.0, alpha=ease, color_override=None)
+            act_scale = 0.84 + 0.16 * ease
+            act_alpha = 0.75 + 0.25 * ease
+            if lbl_active is not None:
+                lbl_active.set_anim_state(scale=act_scale, alpha=act_alpha, color_override=None)
+            if karaoke is not None:
+                karaoke.set_anim_state(scale=act_scale, alpha=act_alpha)
+            if lbl_romaji is not None:
+                lbl_romaji.set_anim_state(scale=1.0, alpha=0.35 + 0.65 * ease, color_override=None)
+            if lbl_trans is not None:
+                lbl_trans.set_anim_state(scale=1.0, alpha=0.35 + 0.65 * ease, color_override=None)
+            if lbl_next is not None:
+                next_scale = 1.14 - 0.14 * ease
+                next_col = lerp_color(self._col_hi, self._col_sub, ease)
+                lbl_next.set_anim_state(scale=next_scale, alpha=1.0, color_override=next_col)
+            if lbl_next2 is not None:
+                lbl_next2.set_anim_state(scale=1.0, alpha=1.0, color_override=None)
+
+    def _tick(self) -> None:
+        if not self._animating:
+            self._timer.stop()
+            return
+        elapsed = max(0.0, time.monotonic() - self._start_mono)
+        raw_t = elapsed / max(0.05, self._duration_sec)
+        if raw_t >= 1.0:
+            self.stop_animation(reset=True)
+        else:
+            self._apply_progress(raw_t)
 
 
 class SegmentedModeSwitch(QWidget):
@@ -581,6 +848,8 @@ class KaraokeLyricWidget(QWidget):
         self._playback_time = 0.0
         self._align_progress = 0.0  # 0.0 = Left, 1.0 = Center
         self._is_intro = False
+        self._anim_scale: float = 1.0
+        self._anim_alpha: float = 1.0
 
         self._font_families = ["Segoe UI", "Yu Gothic UI", "Meiryo UI", "Malgun Gothic", "Microsoft YaHei UI", "Leelawadee UI"]
         self._font_px = 24
@@ -749,13 +1018,35 @@ class KaraokeLyricWidget(QWidget):
         self._rows_cache = None
         self._recompute_min_height()
 
+    def set_anim_state(self, scale: float = 1.0, alpha: float = 1.0) -> None:
+        sc = max(0.5, min(1.5, float(scale)))
+        al = max(0.0, min(1.0, float(alpha)))
+        if abs(sc - self._anim_scale) > 0.001 or abs(al - self._anim_alpha) > 0.002:
+            self._anim_scale = sc
+            self._anim_alpha = al
+            self.update()
+
+    def reset_anim_state(self) -> None:
+        self.set_anim_state(scale=1.0, alpha=1.0)
+
     def paintEvent(self, event):
+        if self._anim_alpha <= 0.005:
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
         w = self.width()
         h = self.height()
+        if self._anim_alpha < 0.998:
+            painter.setOpacity(self._anim_alpha)
+        if abs(self._anim_scale - 1.0) > 0.001:
+            px = 4.0 + (w * 0.5 - 4.0) * self._align_progress
+            py = h * 0.5
+            painter.translate(px, py)
+            painter.scale(self._anim_scale, self._anim_scale)
+            painter.translate(-px, -py)
+
         avail_w = max(160, w - 8)
         font, fm, rows, line_h, _ = self._layout_rows(avail_w)
         painter.setFont(font)

@@ -330,6 +330,95 @@ class TestPhase3WidgetsAndOverlay(unittest.TestCase):
         kw.render(pm2)
         self.assertFalse(pm2.isNull())
 
+    def test_lyric_line_transition_animation_slide_zoom_and_upcoming_stability(self):
+        from modules.karaoke_widgets import LyricAnimatedViewport, parse_css_color
+
+        win = LyricOverlayWindow(
+            self._make_settings(display_mode=1, always_show_controls=True),
+            _DummyListener(),
+            _DummyProvider(),
+        )
+        win._trigger_track_media_load = lambda: None
+        win._start_async_lyric_fetch = lambda *a, **kw: None
+        win.show()
+        self.app.processEvents()
+        try:
+            self.assertIsInstance(win.lyrics_widget, LyricAnimatedViewport)
+            ms = MediaState(title="Anim Song", artist="Singer", is_playing=True, position=5.0, duration=180.0)
+            win._handle_media_updated(ms)
+            gen = win._track_gen
+            win._on_lyrics_fetched(gen, ms.title, ms.artist, 180.0, False, {
+                "title": "Anim Song",
+                "artist": "Singer",
+                "synced": True,
+                "has_real_timestamps": True,
+                "lines": [
+                    {"time": 5.0, "text": "First lyric line"},
+                    {"time": 10.0, "text": "Second lyric line"},
+                    {"time": 15.0, "text": "Third upcoming line"},
+                    {"time": 20.0, "text": "Fourth far line"},
+                ],
+            })
+            # Initial load stops animation cleanly at rest
+            self.assertFalse(win.lyrics_widget.is_animating())
+
+            # Advance from Line 0 -> Line 1: triggers smooth upward glide + shrink old + grow new + steady upcoming!
+            win.playback_clock.seek_immediate(10.2)
+            win.update_lyric_display()
+            self.assertTrue(win.lyrics_widget.is_animating())
+            self.assertEqual(win.lbl_prev.text(), "First lyric line")
+            self.assertEqual(win.lbl_active.text(), "Second lyric line")
+            self.assertEqual(win.lbl_next.text(), "Third upcoming line")
+
+            # At start (t=0.0): old line starts enlarged (shrinking back to normal), new line starts smaller (growing),
+            # upcoming lines keep normal 1.0x size & soft muted color while gliding up!
+            win.lyrics_widget._apply_progress(0.0)
+            slide_0 = win.lyrics_widget._slide_y
+            self.assertGreater(slide_0, 0.0)
+            self.assertGreater(win.lbl_prev._anim_scale, 1.12)
+            self.assertLess(win.lbl_active._anim_scale, 0.85)
+            self.assertLess(win.karaoke_widget._anim_scale, 0.85)
+            self.assertAlmostEqual(win.lbl_next._anim_scale, 1.0, places=3)
+            self.assertIsNone(win.lbl_next._anim_color)
+            self.assertAlmostEqual(win.lbl_next2._anim_scale, 1.0, places=3)
+            self.assertIsNone(win.lbl_next2._anim_color)
+
+            # Mid-transition (t=0.5): smooth monotonic progress & paints cleanly without crash
+            win.lyrics_widget._apply_progress(0.5)
+            self.assertGreater(win.lyrics_widget._slide_y, 0.0)
+            self.assertLess(win.lyrics_widget._slide_y, slide_0)
+            self.assertGreater(win.lbl_prev._anim_scale, 1.0)
+            self.assertLess(win.lbl_prev._anim_scale, 1.18)
+            self.assertGreater(win.lbl_active._anim_scale, 0.80)
+            self.assertLess(win.lbl_active._anim_scale, 1.0)
+            self.assertAlmostEqual(win.lbl_next._anim_scale, 1.0, places=3)
+
+            pm_mid = QPixmap(420, 220)
+            win.lyrics_widget.render(pm_mid)
+            self.assertFalse(pm_mid.isNull())
+
+            # Finish transition -> returns cleanly to rest (0px offset, 1.0x scale, timer stopped)
+            win.lyrics_widget.stop_animation(reset=True)
+            self.assertFalse(win.lyrics_widget.is_animating())
+            self.assertAlmostEqual(win.lyrics_widget._slide_y, 0.0, places=3)
+            self.assertAlmostEqual(win.lbl_prev._anim_scale, 1.0, places=3)
+            self.assertAlmostEqual(win.lbl_active._anim_scale, 1.0, places=3)
+            self.assertAlmostEqual(win.karaoke_widget._anim_scale, 1.0, places=3)
+            self.assertIsNone(win.lbl_prev._anim_color)
+            self.assertIsNone(win.lbl_active._anim_color)
+
+            # Backward jump reverses slide direction cleanly (< 0)
+            win.lyrics_widget.trigger_transition(direction=-1, animate=True)
+            self.assertLess(win.lyrics_widget._slide_y, 0.0)
+            win.lyrics_widget.stop_animation(reset=True)
+
+            # CSS rgba color helper parses both hex & rgba()
+            c_rgba = parse_css_color("rgba(255, 255, 255, 0.78)")
+            self.assertEqual(c_rgba.red(), 255)
+            self.assertAlmostEqual(c_rgba.alpha(), 199, delta=2)
+        finally:
+            win.close()
+
     def test_pill_dock_mode_and_restore(self):
         win = LyricOverlayWindow(self._make_settings(display_mode=2, win_w=680, win_h=220), _DummyListener(), _DummyProvider())
         win.show()

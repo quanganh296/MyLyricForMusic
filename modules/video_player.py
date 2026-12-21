@@ -235,11 +235,50 @@ class VideoStreamResolver(QThread):
                 yt_track = str(info.get("track") or "").strip()
                 yt_artist = str(info.get("artist") or info.get("creator") or "").strip()
                 yt_album = str(info.get("album") or "").strip()
-                if yt_track or yt_artist or yt_album:
+                desc_track = ""
+                desc_artist = ""
+                caption_url = ""
+                caption_lang = ""
+                try:
+                    from modules.lyrics_provider import extract_track_from_description
+                    desc_track, desc_artist = extract_track_from_description(str(info.get("description") or ""))
+                except Exception:
+                    pass
+
+                # Pick best available subtitle / auto-caption URL (zero extra HTTP cost here!)
+                for cap_bucket in (info.get("subtitles"), info.get("automatic_captions")):
+                    if caption_url or not isinstance(cap_bucket, dict):
+                        break
+                    pref_langs = ("vi", "vi-orig", "en", "en-orig", "ja", "ko", "zh-Hans", "zh-Hant")
+                    lang_order = [k for k in pref_langs if k in cap_bucket] + [k for k in cap_bucket.keys() if k not in pref_langs]
+                    for lg in lang_order:
+                        entries = cap_bucket.get(lg)
+                        if not isinstance(entries, list):
+                            continue
+                        for fmt_pref in ("json3", "vtt", "srv3"):
+                            for ent in entries:
+                                if isinstance(ent, dict) and ent.get("ext") == fmt_pref and ent.get("url"):
+                                    caption_url = str(ent["url"])
+                                    caption_lang = str(lg)
+                                    break
+                            if caption_url:
+                                break
+                        if caption_url:
+                            break
+
+                if yt_track or yt_artist or yt_album or desc_track or caption_url:
                     self.track_metadata_found.emit(
                         self.req_key,
                         vid,
-                        {"track": yt_track, "artist": yt_artist, "album": yt_album},
+                        {
+                            "track": yt_track,
+                            "artist": yt_artist,
+                            "album": yt_album,
+                            "description_track": desc_track,
+                            "description_artist": desc_artist,
+                            "caption_url": caption_url,
+                            "caption_lang": caption_lang,
+                        },
                     )
 
             if stream_url:

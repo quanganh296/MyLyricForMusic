@@ -321,7 +321,8 @@ class TestGenerationIdDebounceAndUI(unittest.TestCase):
                 self.assertEqual(len(win._current_lyric_candidates), 1)
                 self.assertEqual(win.btn_wrong_lyrics.objectName(), "WrongLyricsBtnWarn")
 
-                # Open WrongLyricsDialog & pin candidate
+                # Open WrongLyricsDialog & pin candidate (stub search_custom so unit test never opens live sockets)
+                provider.search_custom = lambda _q: []
                 dlg = WrongLyricsDialog(provider, win._current_lyric_candidates, "Rapid Song 10", 200.0, app_lang="vi")
                 pinned_out = {}
                 dlg.candidate_pinned.connect(lambda d: pinned_out.update(d))

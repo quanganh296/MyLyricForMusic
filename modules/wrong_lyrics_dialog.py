@@ -9,6 +9,8 @@ from modules.icon_factory import IconFactory
 from modules.i18n import tr
 from modules.lyrics_provider import build_candidate_preview
 
+_RETIRED_EXTRA_WORKERS: List[QThread] = []
+
 
 def _fmt_dur(sec: float) -> str:
     s = int(round(float(sec or 0.0)))
@@ -315,9 +317,28 @@ class WrongLyricsDialog(QDialog):
         self.candidate_pinned.emit(chosen)
         self.accept()
 
+    def _retire_worker(self):
+        if self._worker is not None:
+            w = self._worker
+            self._worker = None
+            w.cancel()
+            try:
+                w.ready.disconnect()
+            except Exception:
+                pass
+            if w.isRunning():
+                _RETIRED_EXTRA_WORKERS.append(w)
+                w.finished.connect(lambda wk=w: _RETIRED_EXTRA_WORKERS.remove(wk) if wk in _RETIRED_EXTRA_WORKERS else None)
+
+    def accept(self):
+        self._retire_worker()
+        super().accept()
+
+    def reject(self):
+        self._retire_worker()
+        super().reject()
+
     def closeEvent(self, event):
-        if self._worker and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(300)
+        self._retire_worker()
         super().closeEvent(event)
 

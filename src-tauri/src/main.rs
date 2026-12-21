@@ -27,8 +27,8 @@ use lyrics::{
 };
 use media_gsmtc::{MediaCommand, MediaSessionSnapshot, PlaybackClock, SyncDebugInfo};
 use playlist::{
-    import_youtube_playlist, load_playlists, resolve_youtube_video, save_playlists, PlaylistEntry,
-    PlaylistStore, ResolvedVideo,
+    import_youtube_playlist, load_playlists, quick_search_youtube_video_id, resolve_youtube_video,
+    save_playlists, PlaylistEntry, PlaylistStore, ResolvedVideo,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -86,6 +86,7 @@ pub struct MirrorVideoPayload {
     pub thumbnail: String,
     pub stream_url: String,
     pub is_hls: bool,
+    pub embed_fallback: bool,
     pub duration: f64,
 }
 
@@ -521,7 +522,7 @@ fn spawn_mirror_video_resolver(
 ) {
     tokio::spawn(async move {
         let query = if !video_id.trim().is_empty() {
-            video_id
+            video_id.clone()
         } else if !primary_artist.trim().is_empty() {
             format!("{} {} official mv", clean_title.trim(), primary_artist.trim())
         } else {
@@ -530,7 +531,29 @@ fn spawn_mirror_video_resolver(
         if query.trim().len() < 3 {
             return;
         }
-        if let Ok(resolved) = resolve_youtube_video(&state.base_dir, &query).await {
+
+        // Fast-path: resolve video_id quickly (<0.8s) so we can also fetch SponsorBlock MV intro offset!
+        let found_vid = if !video_id.trim().is_empty() {
+            Some(video_id.clone())
+        } else {
+            quick_search_youtube_video_id(&state.http, &query).await
+        };
+
+        if state.generation_id.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
+
+        // Apply SponsorBlock music_offtopic intro offset automatically for Chrome YouTube MVs!
+        if let Some(ref vid) = found_vid {
+            let sb_intro = state.provider.fetch_sponsorblock_intro(vid).await;
+            if sb_intro >= 1.5 && state.generation_id.load(Ordering::SeqCst) == gen_id {
+                state.remix_engine.lock().unwrap().apply_sponsorblock_intro(sb_intro);
+            }
+        }
+
+        // Try direct HLS m3u8 stream via yt-dlp.exe (zero YouTube UI chrome, exact seek sync!)
+        let lookup_target = found_vid.as_deref().unwrap_or(&query);
+        if let Ok(resolved) = resolve_youtube_video(&state.base_dir, lookup_target, true).await {
             if state.generation_id.load(Ordering::SeqCst) != gen_id {
                 return;
             }
@@ -541,10 +564,32 @@ fn spawn_mirror_video_resolver(
                     thumbnail: resolved.thumbnail,
                     stream_url: resolved.stream_url,
                     is_hls: resolved.is_hls,
+                    embed_fallback: false,
                     duration: resolved.duration,
                 };
                 let _ = app.emit("mirror-video-ready", &payload);
+                return;
             }
+        }
+
+        // Zero-dependency fallback (works even on PCs without yt-dlp.exe or Node.js!):
+        // Emit YouTube embed video_id + crisp YouTube MV thumbnail!
+        if state.generation_id.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
+        if let Some(vid) = found_vid {
+            let payload = MirrorVideoPayload {
+                thumbnail: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+                video_id: vid,
+                title: clean_title,
+                stream_url: String::new(),
+                is_hls: false,
+                embed_fallback: true,
+                duration: 0.0,
+            };
+            let _ = app.emit("mirror-video-ready", &payload);
+        } else {
+            let _ = app.emit("mirror-video-failed", ());
         }
     });
 }
@@ -1461,7 +1506,7 @@ async fn playlist_select_track(
         tr
     };
 
-    let resolved = resolve_youtube_video(&state.base_dir, &track.video_id).await?;
+    let resolved = resolve_youtube_video(&state.base_dir, &track.video_id, false).await?;
     activate_internal_resolved_video(app, Arc::clone(&state), &resolved, Some(playlist_id), track_index).await;
     Ok(resolved)
 }
@@ -1472,7 +1517,7 @@ async fn resolve_video_query(
     state: State<'_, Arc<AppState>>,
     query_or_url: String,
 ) -> Result<ResolvedVideo, String> {
-    let resolved = resolve_youtube_video(&state.base_dir, &query_or_url).await?;
+    let resolved = resolve_youtube_video(&state.base_dir, &query_or_url, false).await?;
     activate_internal_resolved_video(app, Arc::clone(&state), &resolved, None, 0).await;
     Ok(resolved)
 }
@@ -2370,18 +2415,18 @@ mod tests {
         assert!(snap.beat_only_break, "Pure kick drum must be BEAT-ONLY");
         assert_eq!(snap.state_label, "BEAT-ONLY");
 
-        // 2. Now add 850Hz + 1600Hz human vocal formant -> MUST flip to VOCAL!
+        // 2. Now add soft acoustic ballad vocal (850Hz + 1650Hz at gentle volume, rms ~ 0.008) -> MUST flip to VOCAL!
         for ci in 120..145 {
             let t0 = ci as f64 * (chunk_len as f64 / SAMPLE_RATE as f64);
             let mut buf = vec![0.0f32; chunk_len];
             for (i, sample) in buf.iter_mut().enumerate() {
                 let t = t0 + i as f64 / SAMPLE_RATE as f64;
-                let v = 0.25 * (2.0 * PI * 850.0 * t).sin() + 0.18 * (2.0 * PI * 1650.0 * t).sin();
+                let v = 0.012 * (2.0 * PI * 850.0 * t).sin() + 0.009 * (2.0 * PI * 1650.0 * t).sin();
                 *sample = v as f32;
             }
             snap = dsp.analyze_chunk(&buf, t0 + 0.025, true);
         }
-        assert!(snap.vocal_active);
+        assert!(snap.vocal_active, "Soft acoustic ballad vocal must release Break Hold immediately");
         assert_eq!(snap.state_label, "VOCAL");
     }
 

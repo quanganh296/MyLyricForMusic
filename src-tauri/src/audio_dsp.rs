@@ -199,7 +199,7 @@ impl AudioDspAnalyzer {
             .map(|&(_, r)| r)
             .fold(0.0_f64, f64::max);
 
-        let audio_active = recent_rms_peak > 0.008;
+        let audio_active = recent_rms_peak > 0.004;
 
         // Kick/bass onset detection for live BPM estimation (72..185 BPM)
         let bass_avg = if self.recent_bass_env.is_empty() {
@@ -250,12 +250,14 @@ impl AudioDspAnalyzer {
             }
         }
 
-        // Vocal Activity Detection (formant energy dominance over pure bass/kick)
+        // Level-adaptive Vocal Activity Detection:
+        // Detects both energetic pop/rap vocals AND soft acoustic/ballad voices (even at moderate volume),
+        // while keeping pure kick/bass EDM/Vinahouse drops strictly classified as BEAT-ONLY.
         let denom = bass_rms + vocal_rms + high_rms + 1e-9;
         let vocal_ratio = vocal_rms / denom;
         let instant_vocal = audio_active
-            && vocal_rms > 0.014
-            && (vocal_ratio > 0.34 || vocal_rms > bass_rms * 0.75);
+            && ((vocal_rms > 0.0042 && vocal_ratio > 0.36 && vocal_rms > bass_rms * 0.85)
+                || (vocal_rms > 0.012 && (vocal_ratio > 0.30 || vocal_rms > bass_rms * 0.72)));
 
         if instant_vocal {
             self.vocal_hangover_until = now_sec + 0.38;
@@ -343,6 +345,8 @@ pub struct RemixSyncEngine {
     tempo_scale: f64,
     intro_offset: f64,
     dynamic_break_offset: f64,
+    track_duration: f64,
+    lrc_duration: f64,
     breaks: Vec<InstrumentalBreak>,
     active_hold_idx: Option<usize>,
     hold_started_media_pos: f64,
@@ -363,6 +367,8 @@ impl RemixSyncEngine {
             tempo_scale: 1.0,
             intro_offset: 0.0,
             dynamic_break_offset: 0.0,
+            track_duration: 0.0,
+            lrc_duration: 0.0,
             breaks: Vec::new(),
             active_hold_idx: None,
             hold_started_media_pos: 0.0,
@@ -376,6 +382,23 @@ impl RemixSyncEngine {
         if !enabled {
             self.tempo_scale = 1.0;
             self.dynamic_break_offset = 0.0;
+            self.active_hold_idx = None;
+        }
+    }
+
+    pub fn apply_sponsorblock_intro(&mut self, sb_intro_sec: f64) {
+        if sb_intro_sec < 1.5 || self.intro_offset.abs() >= 1.5 || self.dynamic_break_offset.abs() >= 1.5 {
+            return;
+        }
+        let max_shift = if self.track_duration > self.lrc_duration + 1.0 && self.lrc_duration > 30.0 {
+            (self.track_duration - self.lrc_duration + 2.5).min(45.0)
+        } else {
+            18.0
+        };
+        let shift = sb_intro_sec.min(max_shift);
+        self.intro_offset = -shift;
+        self.released_breaks.insert(0);
+        if self.active_hold_idx == Some(0) {
             self.active_hold_idx = None;
         }
     }
@@ -398,10 +421,12 @@ impl RemixSyncEngine {
         };
         self.intro_offset = intro_offset;
         self.dynamic_break_offset = 0.0;
+        self.track_duration = track_duration;
+        self.lrc_duration = lrc_duration;
         self.active_hold_idx = None;
         self.hold_started_media_pos = 0.0;
         self.released_breaks.clear();
-        self.breaks = detect_instrumental_breaks(lines, 5.5);
+        self.breaks = detect_instrumental_breaks(lines, 6.0);
 
         if !self.enabled {
             self.tempo_scale = 1.0;
@@ -552,9 +577,21 @@ impl RemixSyncEngine {
             if let Some(hold_next_idx) = self.active_hold_idx {
                 let held_dur = (media_pos - self.hold_started_media_pos).max(0.0);
                 if let Some(brk) = self.breaks.iter().find(|b| b.next_line_idx == hold_next_idx) {
-                    if audio.vocal_active || held_dur >= 14.0 || media_pos < self.hold_started_media_pos - 1.5 {
+                    let max_hold = if brk.after_line_idx.is_none() {
+                        if self.track_duration > self.lrc_duration + 3.0 && self.lrc_duration > 30.0 {
+                            (self.track_duration - self.lrc_duration).clamp(2.5, 11.0) + 1.0
+                        } else {
+                            6.5
+                        }
+                    } else {
+                        10.0
+                    };
+                    if audio.vocal_active
+                        || held_dur >= max_hold
+                        || media_pos < self.hold_started_media_pos - 1.5
+                    {
                         // Vocals entered (or max safety hold reached): release & align smoothly!
-                        if audio.vocal_active && held_dur > 0.15 && held_dur < 13.5 {
+                        if audio.vocal_active && held_dur > 0.15 && held_dur < max_hold - 0.3 {
                             self.dynamic_break_offset -= held_dur;
                         }
                         self.released_breaks.insert(hold_next_idx);
@@ -568,9 +605,24 @@ impl RemixSyncEngine {
                     self.active_hold_idx = None;
                 }
             } else if audio.beat_only_break {
-                // Check if we just crossed the end of a long instrumental break while ONLY beat is playing
+                // Only engage Break Hold when truly needed:
+                // - Line 0 intro: ONLY if MV has extra intro duration (>3.5s) or Remix or heavy DJ bass intro
+                //   (never falsely hold soft acoustic/ballad intros on regular tracks!).
+                // - Inter-verse/pre-rap break: ONLY during clear beat-only passages (low vocal_ratio).
+                let is_mv_extra_intro = self.track_duration > self.lrc_duration + 3.5
+                    && self.lrc_duration > 30.0
+                    && self.intro_offset.abs() < 1.5;
+                let is_heavy_beat = audio.bass_rms > 0.022 && audio.bass_rms > audio.vocal_rms * 1.3;
                 for brk in &self.breaks {
                     if self.released_breaks.contains(&brk.next_line_idx) {
+                        continue;
+                    }
+                    let allow_this_break = if brk.after_line_idx.is_none() {
+                        is_mv_extra_intro || self.version_kind != "original" || is_heavy_beat
+                    } else {
+                        audio.vocal_ratio < 0.34
+                    };
+                    if !allow_this_break {
                         continue;
                     }
                     if base_lrc >= brk.end_time - 0.25 && base_lrc <= brk.end_time + 1.5 {

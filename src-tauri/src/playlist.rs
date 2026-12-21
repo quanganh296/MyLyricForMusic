@@ -104,11 +104,61 @@ pub fn save_playlists(base_dir: &Path, store: &PlaylistStore) -> Result<(), Stri
     fs::write(&p, json).map_err(|e| e.to_string())
 }
 
+static YT_HTML_VIDEO_ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#""videoId"\s*:\s*"([a-zA-Z0-9_-]{11})""#).unwrap());
+
+/// Fast zero-dependency YouTube search fallback (returns the top 11-char video_id in <1s without yt-dlp/Node).
+pub async fn quick_search_youtube_video_id(client: &reqwest::Client, query: &str) -> Option<String> {
+    let q = query.trim();
+    if let Some(vid) = extract_video_id(q) {
+        return Some(vid);
+    }
+    if q.len() < 2 {
+        return None;
+    }
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}",
+        urlencoding::encode(q)
+    );
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    YT_HTML_VIDEO_ID_RE
+        .captures(&html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn detect_js_runtime() -> Option<&'static str> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for (exe, name) in [("node.exe", "node"), ("deno.exe", "deno"), ("bun.exe", "bun")] {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.join(exe).exists() {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn run_ytdlp_json(base_dir: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
     let Some(ytdlp) = resolve_ytdlp_bin(base_dir) else {
         return Err("yt-dlp.exe not found in bin/ folder".to_string());
     };
     let mut cmd = Command::new(&ytdlp);
+    if let Some(rt) = detect_js_runtime() {
+        cmd.args(["--js-runtimes", rt]);
+    }
     cmd.args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -117,7 +167,7 @@ async fn run_ytdlp_json(base_dir: &Path, args: &[&str]) -> Result<serde_json::Va
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(35), cmd.output())
+    let output = tokio::time::timeout(std::time::Duration::from_secs(28), cmd.output())
         .await
         .map_err(|_| "yt-dlp timed out".to_string())?
         .map_err(|e| format!("Failed to launch yt-dlp: {e}"))?;
@@ -276,10 +326,12 @@ fn pick_best_caption(json: &serde_json::Value) -> (String, String) {
     (String::new(), String::new())
 }
 
-/// Resolves a YouTube URL, 11-char video_id, or search query into playable stream URL + rich metadata.
+/// Resolves a YouTube URL, 11-char video_id, or search query into playable HLS/MP4 stream + rich metadata.
+/// Uses `--skip-download` + full format inspection so HLS `m3u8` H.264 streams (HTTP 200, zero 403) are prioritized!
 pub async fn resolve_youtube_video(
     base_dir: &Path,
     query_or_id: &str,
+    video_only_mirror: bool,
 ) -> Result<ResolvedVideo, String> {
     let trimmed = query_or_id.trim();
     if trimmed.is_empty() {
@@ -293,6 +345,14 @@ pub async fn resolve_youtube_video(
         format!("ytsearch1:{trimmed}")
     };
 
+    let fmt_expr = if video_only_mirror {
+        // For muted MV mirror: prefer H.264 HLS m3u8 (231=480p, 232=720p, 230=360p) -> HTTP 200 in WebView2 hls.js!
+        "231/232/230/bestvideo[protocol=m3u8_native][vcodec^=avc1][height<=720]/best[protocol=m3u8_native][height<=720]/18/best[height<=720]/best"
+    } else {
+        // For internal Playlist with audio: prefer HLS combined or progressive mp4
+        "best[protocol=m3u8_native][height<=720]/18/best[ext=mp4][height<=720]/best[height<=720]/best"
+    };
+
     let json = run_ytdlp_json(
         base_dir,
         &[
@@ -300,20 +360,19 @@ pub async fn resolve_youtube_video(
             "--no-playlist",
             "--no-warnings",
             "--quiet",
+            "--ignore-no-formats-error",
             "-f",
-            "best[ext=mp4][height<=720]/best[protocol=m3u8_native][height<=720]/best[height<=720]/best",
+            fmt_expr,
             &target,
         ],
     )
     .await?;
 
-    // Handle ytsearch1 wrapper
-    let info = if let Some(first) = json
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-    {
-        first
+    // Handle ytsearch1 wrapper (and guard against null entry)
+    let info = if let Some(arr) = json.get("entries").and_then(|v| v.as_array()) {
+        arr.iter()
+            .find(|e| e.is_object())
+            .ok_or_else(|| "No playable YouTube video found".to_string())?
     } else {
         &json
     };
@@ -344,62 +403,84 @@ pub async fn resolve_youtube_video(
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
 
-    let mut stream_url = info
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let mut is_hls = stream_url.contains(".m3u8")
-        || info
-            .get("protocol")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .contains("m3u8");
+    let mut stream_url = String::new();
+    let mut is_hls = false;
     let mut audio_url = String::new();
 
-    if stream_url.is_empty() {
-        if let Some(fmts) = info.get("formats").and_then(|v| v.as_array()) {
-            // Prefer progressive mp4 <= 720p with both audio & video
-            let mut best_prog: Option<(i64, String)> = None;
-            let mut best_hls: Option<(i64, String)> = None;
-            let mut best_audio: Option<(i64, String)> = None;
+    // Always inspect `formats` array to pick the cleanest HTTP-200 HLS H.264 stream (never 403 SABR!)
+    if let Some(fmts) = info.get("formats").and_then(|v| v.as_array()) {
+        let mut best_hls_av: Option<(i64, String)> = None;
+        let mut best_hls_vid: Option<(i64, String)> = None;
+        let mut best_prog: Option<(i64, String)> = None;
+        let mut best_audio: Option<(i64, String)> = None;
 
-            for f in fmts {
-                let u = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                if u.is_empty() {
-                    continue;
+        for f in fmts {
+            let u = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if u.is_empty() {
+                continue;
+            }
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            let proto = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+            let is_m3u8 = proto.contains("m3u8") || u.contains(".m3u8") || u.contains("/hls_playlist/");
+            let is_h264 = vcodec.starts_with("avc1") || vcodec.starts_with("h264");
+
+            if is_m3u8 && vcodec != "none" && height >= 240 && height <= 720 {
+                // Rank H.264 highest, prefer 480p-720p for crisp fast playback
+                let score = height + if is_h264 { 2000 } else { 0 };
+                if acodec != "none" {
+                    if best_hls_av.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                        best_hls_av = Some((score, u.to_string()));
+                    }
+                } else if best_hls_vid.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                    best_hls_vid = Some((score, u.to_string()));
                 }
-                let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
-                let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
-                let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-                let proto = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-
-                if vcodec != "none" && acodec != "none" && height <= 720 {
-                    if proto.contains("m3u8") || u.contains(".m3u8") {
-                        if best_hls.as_ref().map(|(h, _)| height > *h).unwrap_or(true) {
-                            best_hls = Some((height, u.to_string()));
-                        }
-                    } else if best_prog.as_ref().map(|(h, _)| height > *h).unwrap_or(true) {
-                        best_prog = Some((height, u.to_string()));
-                    }
-                } else if vcodec == "none" && acodec != "none" {
-                    let abr = f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
-                    if best_audio.as_ref().map(|(b, _)| abr > *b).unwrap_or(true) {
-                        best_audio = Some((abr, u.to_string()));
-                    }
+            } else if !is_m3u8 && vcodec != "none" && acodec != "none" && height <= 720 {
+                if best_prog.as_ref().map(|(h, _)| height > *h).unwrap_or(true) {
+                    best_prog = Some((height, u.to_string()));
+                }
+            } else if vcodec == "none" && acodec != "none" {
+                let abr = f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+                let bonus = if is_m3u8 { 1000 } else { 0 };
+                if best_audio.as_ref().map(|(b, _)| abr + bonus > *b).unwrap_or(true) {
+                    best_audio = Some((abr + bonus, u.to_string()));
                 }
             }
-            if let Some((_, u)) = best_prog {
+        }
+
+        if video_only_mirror {
+            if let Some((_, u)) = best_hls_vid.or(best_hls_av) {
+                stream_url = u;
+                is_hls = true;
+            } else if let Some((_, u)) = best_prog {
                 stream_url = u;
                 is_hls = false;
-            } else if let Some((_, u)) = best_hls {
+            }
+        } else {
+            if let Some((_, u)) = best_hls_av {
+                stream_url = u;
+                is_hls = true;
+            } else if let Some((_, u)) = best_prog {
+                stream_url = u;
+                is_hls = false;
+            } else if let Some((_, u)) = best_hls_vid {
                 stream_url = u;
                 is_hls = true;
             }
-            if let Some((_, u)) = best_audio {
-                audio_url = u;
-            }
         }
+        if let Some((_, u)) = best_audio {
+            audio_url = u;
+        }
+    }
+
+    if stream_url.is_empty() {
+        stream_url = info
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        is_hls = stream_url.contains(".m3u8") || stream_url.contains("/hls_playlist/");
     }
 
     let desc = info

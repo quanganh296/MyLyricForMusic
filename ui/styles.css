@@ -563,9 +563,11 @@ button {
   display: none;
 }
 
-#video-player {
+#video-player,
+.video-embed {
   width: 100%;
   height: 100%;
+  border: none;
   object-fit: contain;
   background: #05070a;
 }

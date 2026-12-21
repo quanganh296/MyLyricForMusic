@@ -29,6 +29,8 @@ const state = {
   hlsInstance: null,
   internalVideoActive: false,
   mirrorVideoActive: false,
+  mirrorEmbedActive: false,
+  mirrorEmbedLastSync: 0,
   mirrorVideoTrackKey: "",
 };
 
@@ -402,7 +404,14 @@ function stopVideoElement() {
   video.pause();
   video.removeAttribute("src");
   video.load();
+  video.classList.remove("hidden");
+  const emb = $("video-embed");
+  if (emb) {
+    emb.src = "about:blank";
+    emb.classList.add("hidden");
+  }
   state.mirrorVideoActive = false;
+  state.mirrorEmbedActive = false;
   $("video-loading-label").classList.add("hidden");
 }
 
@@ -438,21 +447,45 @@ function playResolvedVideo(resolved) {
 
 /// Loads the real YouTube MV stream MUTED and tightly synchronized to external Chrome/Spotify playback!
 function playMirrorVideo(mirror) {
-  if (state.internalVideoActive || !mirror || !mirror.stream_url) return;
+  if (state.internalVideoActive || !mirror) return;
   const video = $("video-player");
+  const emb = $("video-embed");
+  const thumb = $("video-thumb");
   stopVideoElement();
-  state.mirrorVideoActive = true;
   state.mirrorVideoTrackKey = state.track?.track_key || "";
+  $("video-loading-label").classList.add("hidden");
+
+  if (mirror.embed_fallback || !mirror.stream_url) {
+    if (mirror.video_id && emb) {
+      const startSec = Math.max(0, Math.floor(state.position || 0));
+      state.mirrorEmbedActive = true;
+      state.mirrorVideoActive = true;
+      video.classList.add("hidden");
+      thumb.classList.add("hidden");
+      emb.classList.remove("hidden");
+      emb.src = `https://www.youtube-nocookie.com/embed/${mirror.video_id}?autoplay=1&mute=1&controls=0&modestbranding=1&rel=0&playsinline=1&enablejsapi=1&start=${startSec}`;
+    } else if (mirror.thumbnail) {
+      thumb.src = mirror.thumbnail;
+      thumb.classList.remove("hidden");
+    }
+    return;
+  }
+
+  state.mirrorVideoActive = true;
+  state.mirrorEmbedActive = false;
   video.muted = true;
   video.volume = 0;
 
-  // Show crisp YouTube MV thumbnail only until first video frame paints
-  const thumb = $("video-thumb");
   if (mirror.thumbnail) {
     thumb.src = mirror.thumbnail;
     thumb.classList.remove("hidden");
   }
-  $("video-loading-label").classList.add("hidden");
+
+  const fallbackToEmbed = () => {
+    if (mirror.video_id && !state.internalVideoActive && !state.mirrorEmbedActive) {
+      playMirrorVideo({ ...mirror, stream_url: "", embed_fallback: true });
+    }
+  };
 
   const seekAndSyncStart = () => {
     thumb.classList.add("hidden");
@@ -467,9 +500,13 @@ function playMirrorVideo(mirror) {
   };
 
   video.onplaying = () => thumb.classList.add("hidden");
+  video.onerror = fallbackToEmbed;
 
   if (mirror.is_hls && window.Hls && window.Hls.isSupported()) {
     const hls = new window.Hls({ enableWorker: true });
+    hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+      if (data?.fatal) fallbackToEmbed();
+    });
     hls.loadSource(mirror.stream_url);
     hls.attachMedia(video);
     hls.on(window.Hls.Events.MANIFEST_PARSED, seekAndSyncStart);
@@ -1246,21 +1283,33 @@ async function subscribeBackendEvents() {
 
     // Tightly keep muted mirror YouTube MV in sync with external Chrome/Spotify playback!
     if (state.mirrorVideoActive && !state.internalVideoActive) {
-      const video = $("video-player");
-      if (video.readyState >= 1) {
-        const rate = Number.isFinite(t.playback_rate) && t.playback_rate >= 0.25 ? t.playback_rate : 1.0;
-        if (Math.abs((video.playbackRate || 1.0) - rate) > 0.03) {
-          video.playbackRate = rate;
-        }
-        if (t.is_playing && video.paused) {
-          video.play().catch(() => {});
-        } else if (!t.is_playing && !video.paused) {
-          video.pause();
-        }
-        if (Number.isFinite(t.position) && Math.abs((video.currentTime || 0) - t.position) > 0.75) {
+      if (state.mirrorEmbedActive) {
+        const emb = $("video-embed");
+        const nowMs = Date.now();
+        if (emb?.contentWindow && nowMs - state.mirrorEmbedLastSync > 2000) {
+          state.mirrorEmbedLastSync = nowMs;
+          const cmd = t.is_playing ? "playVideo" : "pauseVideo";
           try {
-            video.currentTime = t.position;
+            emb.contentWindow.postMessage(JSON.stringify({ event: "command", func: cmd, args: [] }), "*");
           } catch {}
+        }
+      } else {
+        const video = $("video-player");
+        if (video.readyState >= 1) {
+          const rate = Number.isFinite(t.playback_rate) && t.playback_rate >= 0.25 ? t.playback_rate : 1.0;
+          if (Math.abs((video.playbackRate || 1.0) - rate) > 0.03) {
+            video.playbackRate = rate;
+          }
+          if (t.is_playing && video.paused) {
+            video.play().catch(() => {});
+          } else if (!t.is_playing && !video.paused) {
+            video.pause();
+          }
+          if (Number.isFinite(t.position) && Math.abs((video.currentTime || 0) - t.position) > 0.75) {
+            try {
+              video.currentTime = t.position;
+            } catch {}
+          }
         }
       }
     }
@@ -1302,6 +1351,10 @@ async function subscribeBackendEvents() {
 
   await listen("mirror-video-ready", ({ payload }) => {
     if (payload) playMirrorVideo(payload);
+  });
+
+  await listen("mirror-video-failed", () => {
+    $("video-loading-label").classList.add("hidden");
   });
 
   await listen("lyrics-updated", ({ payload }) => {

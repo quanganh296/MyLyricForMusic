@@ -1,5 +1,15 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.2
+- **Sửa triệt để lỗi kẹt `Break Hold` / `... (Nhạc dạo đầu) ...` trên nhạc Ballad & Acoustic:**
+  - Nâng cấp bộ nhận diện giọng hát WASAPI (VAD) thích ứng theo mức âm lượng (`vocal_rms > 0.0042` kết hợp tỷ lệ formant giọng/bass) giúp nhả `Break Hold` ngay khi ca sĩ vào câu đầu ở các bài ballad dịu nhẹ, đồng thời vẫn giữ chính xác `BEAT-ONLY` trên nhạc Remix / EDM / kick nặng.
+  - Tự động tra **SponsorBlock intro MV** ngay khi tìm được `video_id` YouTube để bù đoạn nhạc dạo đầu của MV chính xác đến từng giây.
+- **Sửa triệt để lỗi khung Video tải mãi không hiện MV YouTube:**
+  - Bổ sung tìm nhanh `video_id` YouTube thuần Rust (<1 giây), tự kích hoạt `--js-runtimes node` cho `yt-dlp.exe` và ưu tiên luồng **HLS `.m3u8` H.264 (`480p`/`720p`, HTTP 200/206 không bị 403)** phát mượt qua `hls.js`.
+  - Thêm tầng dự phòng **YouTube Embed (`youtube-nocookie.com/embed`)** tắt tiếng tự đồng bộ, đảm bảo khung Video phát MV mượt ngay cả trên máy không cài sẵn `yt-dlp.exe` hay Node.js.
+- **Tích hợp sẵn Cloudflare Worker Shared AI Proxy + KV Cache dùng chung:**
+  - Gắn sẵn URL proxy mặc định `https://lyricoverlay-proxy.lyricoverlay-qn.workers.dev` để mọi người dùng phổ thông mở app lên là có ngay **dịch ngữ cảnh AI (`qwen/qwen3.8-27b`) + phiên âm + nhận diện bài hát AcoustID** mà không cần tự nhập API Key.
+
 ## v1.0.1
 - **Cloudflare Worker Proxy + Cache dùng chung cho người dùng phổ thông:**
   - Bổ sung mã nguồn hoàn chỉnh `cloudflare-worker/` (Cloudflare Workers + KV Cache dùng chung + giới hạn chống spam theo IP) cho phép người dùng cuối sử dụng dịch lời AI (Groq) và nhận diện âm thanh (AcoustID) **mà không cần tự tạo hay nhập API Key**.

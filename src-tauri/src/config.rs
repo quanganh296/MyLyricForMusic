@@ -4,8 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "LyricOverlay";
-pub const APP_VERSION: &str = "v1.0.0-Rust";
+pub const APP_VERSION: &str = "v1.0.1";
 pub const GITHUB_REPO: &str = "quanganh296/MyLyricForMusic";
+/// Optional default Cloudflare Worker proxy URL baked in for all public users (leave empty until deployed).
+pub const DEFAULT_PROXY_URL: &str = "";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceOffsetEntry {
@@ -60,6 +62,9 @@ pub struct AppConfig {
     pub update_check_interval_min: u32,
     pub updater_etag: String,
     pub updater_cached_release: Option<serde_json::Value>,
+
+    // Shared Cloudflare Worker Proxy URL (lets public users translate/identify without personal API keys)
+    pub proxy_url: String,
 
     // Personal local API keys & offline Whisper model path (saved ONLY in git-ignored config.json)
     pub groq_api_key: String,
@@ -119,8 +124,9 @@ impl Default for AppConfig {
             update_check_interval_min: 45,
             updater_etag: String::new(),
             updater_cached_release: None,
+            proxy_url: DEFAULT_PROXY_URL.to_string(),
             groq_api_key: String::new(),
-            groq_model: "llama-3.3-70b-versatile".to_string(),
+            groq_model: "qwen/qwen3.8-27b".to_string(),
             acoustid_api_key: String::new(),
             whisper_model_path: "ggml-base.bin".to_string(),
             monitor_geometries: HashMap::new(),
@@ -171,7 +177,17 @@ pub fn resolve_base_dir() -> PathBuf {
 pub fn load_config(base_dir: &Path) -> AppConfig {
     let path = base_dir.join("config.json");
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            // Auto-migrate retired Groq model names to active live fast model
+            if matches!(
+                cfg.groq_model.trim(),
+                "" | "llama-3.3-70b-versatile" | "llama-3.1-8b-instant" | "llama3-70b-8192"
+            ) {
+                cfg.groq_model = "qwen/qwen3.8-27b".to_string();
+            }
+            if cfg.proxy_url.trim().is_empty() && !DEFAULT_PROXY_URL.is_empty() {
+                cfg.proxy_url = DEFAULT_PROXY_URL.to_string();
+            }
             return cfg;
         }
     }

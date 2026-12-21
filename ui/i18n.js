@@ -106,6 +106,8 @@ export const I18N = {
     bt_battery: "Pin Bluetooth",
     ghost_active_hint: "Đang bật xuyên chuột (Ctrl+Alt+Shift+G để tắt)",
     listening_audio: "Đang nghe âm thanh nhận diện bài hát...",
+    proxy_url_label: "URL Proxy dùng chung (Cloudflare Worker — không cần API Key)",
+    video_loading: "Đang đồng bộ video MV YouTube...",
     saved_toast: "Đã lưu cài đặt",
   },
   en: {
@@ -202,6 +204,8 @@ export const I18N = {
     bt_battery: "Bluetooth Battery",
     ghost_active_hint: "Ghost Mode active (Ctrl+Alt+Shift+G to disable)",
     listening_audio: "Listening to live audio to identify track...",
+    proxy_url_label: "Shared Proxy URL (Cloudflare Worker — no API key needed)",
+    video_loading: "Syncing YouTube MV video...",
     saved_toast: "Settings saved",
   },
   ja: {
@@ -298,6 +302,8 @@ export const I18N = {
     bt_battery: "Bluetooth バッテリー",
     ghost_active_hint: "ゴーストモード有効 (Ctrl+Alt+Shift+Gで解除)",
     listening_audio: "音声を聴いて曲を認識中...",
+    proxy_url_label: "共有プロキシURL (Cloudflare Worker・APIキー不要)",
+    video_loading: "YouTube MVを同期中...",
     saved_toast: "設定を保存しました",
   },
   zh: {
@@ -394,6 +400,8 @@ export const I18N = {
     bt_battery: "蓝牙电量",
     ghost_active_hint: "鼠标穿透已开启 (Ctrl+Alt+Shift+G 关闭)",
     listening_audio: "正在聆听音频识别歌曲...",
+    proxy_url_label: "共享代理 URL (Cloudflare Worker — 无需 API 密钥)",
+    video_loading: "正在同步 YouTube MV 视频...",
     saved_toast: "设置已保存",
   },
   ko: {
@@ -490,6 +498,8 @@ export const I18N = {
     bt_battery: "블루투스 배터리",
     ghost_active_hint: "고스트 모드 활성 (Ctrl+Alt+Shift+G 해제)",
     listening_audio: "실시간 오디오로 곡을 인식하는 중...",
+    proxy_url_label: "공유 프록시 URL (Cloudflare Worker — API 키 불필요)",
+    video_loading: "YouTube MV 동기화 중...",
     saved_toast: "설정이 저장되었습니다",
   },
   th: {
@@ -586,6 +596,8 @@ export const I18N = {
     bt_battery: "แบตเตอรี่บลูทูธ",
     ghost_active_hint: "โหมดทะลุคลิกเปิดอยู่ (Ctrl+Alt+Shift+G เพื่อปิด)",
     listening_audio: "กำลังฟังเสียงเพื่อระบุเพลง...",
+    proxy_url_label: "URL พร็อกซีกลาง (Cloudflare Worker — ไม่ต้องใช้ API Key)",
+    video_loading: "กำลังซิงค์วิดีโอ MV YouTube...",
     saved_toast: "บันทึกการตั้งค่าแล้ว",
   },
   es: {
@@ -682,6 +694,8 @@ export const I18N = {
     bt_battery: "Batería Bluetooth",
     ghost_active_hint: "Modo Fantasma activo (Ctrl+Alt+Shift+G para salir)",
     listening_audio: "Escuchando audio para identificar canción...",
+    proxy_url_label: "URL de Proxy compartido (Cloudflare Worker — sin clave API)",
+    video_loading: "Sincronizando video MV de YouTube...",
     saved_toast: "Ajustes guardados",
   },
   fr: {
@@ -778,6 +792,8 @@ export const I18N = {
     bt_battery: "Batterie Bluetooth",
     ghost_active_hint: "Mode Fantôme actif (Ctrl+Alt+Shift+G pour quitter)",
     listening_audio: "Écoute audio en cours pour identifier le titre...",
+    proxy_url_label: "URL Proxy partagé (Cloudflare Worker — sans clé API)",
+    video_loading: "Synchronisation du clip YouTube...",
     saved_toast: "Paramètres enregistrés",
   },
 };

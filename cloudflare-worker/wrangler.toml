@@ -1,0 +1,17 @@
+name = "lyricoverlay-proxy"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+
+# Create the KV namespace once with:
+#   npx wrangler kv namespace create LYRIC_CACHE
+# Then paste the returned "id" below before running `npx wrangler deploy`.
+[[kv_namespaces]]
+binding = "LYRIC_CACHE"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+RATE_LIMIT_PER_HOUR = "35"
+CACHE_TTL_SECONDS = "15552000"
+PRIMARY_GROQ_MODEL = "qwen/qwen3.8-27b"
+FALLBACK_GROQ_MODELS = "openai/gpt-oss-120b,openai/gpt-oss-20b"
+

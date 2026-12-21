@@ -28,6 +28,8 @@ const state = {
   pendingRelease: null,
   hlsInstance: null,
   internalVideoActive: false,
+  mirrorVideoActive: false,
+  mirrorVideoTrackKey: "",
 };
 
 // Persistent DOM elements mapped by lyric line index for smooth 60fps CSS transform glides!
@@ -161,6 +163,15 @@ function applyLineExtras(idx, el) {
 }
 
 function refreshTranslationBindings() {
+  const cfg = state.config;
+  const b = state.translation;
+  const hasSub =
+    Boolean(
+      b &&
+        ((cfg?.enable_translation && (b.translations || []).some((s) => s && s.trim().length > 0)) ||
+          (cfg?.enable_romanization && (b.romanizations || []).some((s) => s && s.trim().length > 0)))
+    );
+  $("lyric-stage").classList.toggle("has-subtitles", hasSub);
   for (const [idx, el] of renderedLineEls.entries()) {
     applyLineExtras(idx, el);
   }
@@ -343,12 +354,12 @@ function updateTrackHeader() {
     }
   });
 
-  // Show album/video thumbnail in video pane if not playing internal video
+  // Show dedicated album art only when not playing internal or mirrored MV video
   const thumbEl = $("video-thumb");
-  if (!state.internalVideoActive && state.track.thumbnail) {
+  if (!state.internalVideoActive && !state.mirrorVideoActive && state.track.thumbnail) {
     thumbEl.src = state.track.thumbnail;
     thumbEl.classList.remove("hidden");
-  } else {
+  } else if (!state.mirrorVideoActive) {
     thumbEl.classList.add("hidden");
   }
 }
@@ -382,14 +393,27 @@ function updateWrongButtonVisibility() {
 // Internal HLS / MP4 Video Player
 // ============================================================================
 
-function playResolvedVideo(resolved) {
+function stopVideoElement() {
   const video = $("video-player");
   if (state.hlsInstance) {
     state.hlsInstance.destroy();
     state.hlsInstance = null;
   }
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  state.mirrorVideoActive = false;
+  $("video-loading-label").classList.add("hidden");
+}
+
+function playResolvedVideo(resolved) {
+  const video = $("video-player");
+  stopVideoElement();
   state.internalVideoActive = true;
+  state.mirrorVideoActive = false;
+  video.muted = false;
   $("video-thumb").classList.add("hidden");
+  $("video-loading-label").classList.add("hidden");
 
   // Switch into Video+Lyric mode automatically when launching a video/playlist track
   if (state.config && state.config.display_mode === 2) {
@@ -409,6 +433,53 @@ function playResolvedVideo(resolved) {
   } else {
     video.src = resolved.stream_url;
     video.play().catch(() => {});
+  }
+}
+
+/// Loads the real YouTube MV stream MUTED and tightly synchronized to external Chrome/Spotify playback!
+function playMirrorVideo(mirror) {
+  if (state.internalVideoActive || !mirror || !mirror.stream_url) return;
+  const video = $("video-player");
+  stopVideoElement();
+  state.mirrorVideoActive = true;
+  state.mirrorVideoTrackKey = state.track?.track_key || "";
+  video.muted = true;
+  video.volume = 0;
+
+  // Show crisp YouTube MV thumbnail only until first video frame paints
+  const thumb = $("video-thumb");
+  if (mirror.thumbnail) {
+    thumb.src = mirror.thumbnail;
+    thumb.classList.remove("hidden");
+  }
+  $("video-loading-label").classList.add("hidden");
+
+  const seekAndSyncStart = () => {
+    thumb.classList.add("hidden");
+    if (Number.isFinite(state.position) && state.position > 0.5) {
+      try {
+        video.currentTime = state.position;
+      } catch {}
+    }
+    if (state.isPlaying) {
+      video.play().catch(() => {});
+    }
+  };
+
+  video.onplaying = () => thumb.classList.add("hidden");
+
+  if (mirror.is_hls && window.Hls && window.Hls.isSupported()) {
+    const hls = new window.Hls({ enableWorker: true });
+    hls.loadSource(mirror.stream_url);
+    hls.attachMedia(video);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, seekAndSyncStart);
+    state.hlsInstance = hls;
+  } else {
+    video.src = mirror.stream_url;
+    video.onloadedmetadata = seekAndSyncStart;
+    if (state.isPlaying) {
+      video.play().catch(() => {});
+    }
   }
 }
 
@@ -577,6 +648,7 @@ function populateSettingsForm() {
   $("cfg-en-trans").checked = !!c.enable_translation;
   $("cfg-en-rom").checked = !!c.enable_romanization;
   $("cfg-en-llm").checked = !!c.enable_llm_translation;
+  $("cfg-proxy-url").value = c.proxy_url || "";
   $("cfg-groq-key").value = c.groq_api_key || "";
   $("cfg-acoustid-key").value = c.acoustid_api_key || "";
   $("cfg-whisper-path").value = c.whisper_model_path || "ggml-base.bin";
@@ -590,11 +662,12 @@ function renderEngineCapabilities() {
   $("about-version-label").textContent = cap.app_version;
   const grid = $("engine-status-grid");
   const rows = [
+    ["Shared Cloud Proxy", cap.proxy_configured],
+    ["Groq LLM API", cap.groq_configured],
+    ["AcoustID API", cap.acoustid_configured],
     ["Whisper Model (.bin)", cap.whisper_model_ready],
     ["whisper-cli.exe", cap.whisper_cli_ready],
     ["yt-dlp.exe", cap.ytdlp_ready],
-    ["Groq LLM API", cap.groq_configured],
-    ["AcoustID API", cap.acoustid_configured],
   ];
   grid.innerHTML = rows
     .map(
@@ -636,6 +709,7 @@ async function saveSettingsFromForm() {
   c.enable_romanization = $("cfg-en-rom").checked;
   c.enable_llm_translation = $("cfg-en-llm").checked;
   c.translate_lang = $("cfg-target-lang").value;
+  c.proxy_url = $("cfg-proxy-url").value.trim();
   c.groq_api_key = $("cfg-groq-key").value.trim();
   c.acoustid_api_key = $("cfg-acoustid-key").value.trim();
   c.whisper_model_path = $("cfg-whisper-path").value.trim();
@@ -770,6 +844,12 @@ function bindEvents() {
       state.config.display_mode = m;
       applyVisualConfig();
       await invoke("update_config", { newConfig: state.config }).catch(() => {});
+      if (m === 1 && !state.internalVideoActive && state.track) {
+        if (!state.mirrorVideoActive || state.mirrorVideoTrackKey !== state.track.track_key) {
+          $("video-loading-label").classList.remove("hidden");
+          invoke("ensure_mirror_video").catch(() => {});
+        }
+      }
     };
   });
 
@@ -878,10 +958,6 @@ function bindEvents() {
     else invoke("media_control", { action: "prev", value: null });
   };
   $("btn-next").onclick = () => {
-    if (state.internalVideoActive) playNextPlaylistTrack(1);
-    else invoke("media_control", { action: "next", value: null });
-  };
-  $("btn-next-track").onclick = () => {
     if (state.internalVideoActive) playNextPlaylistTrack(1);
     else invoke("media_control", { action: "next", value: null });
   };
@@ -1162,6 +1238,33 @@ async function subscribeBackendEvents() {
       rb.classList.add("hidden");
     }
 
+    // Adaptive lyric transition glide speed tailored automatically to the current song's pacing!
+    if (Number.isFinite(t.line_span_sec) && t.line_span_sec > 0) {
+      const glideMs = Math.round(Math.max(170, Math.min(430, t.line_span_sec * 115)));
+      $("lyric-viewport").style.setProperty("--glide-ms", `${glideMs}ms`);
+    }
+
+    // Tightly keep muted mirror YouTube MV in sync with external Chrome/Spotify playback!
+    if (state.mirrorVideoActive && !state.internalVideoActive) {
+      const video = $("video-player");
+      if (video.readyState >= 1) {
+        const rate = Number.isFinite(t.playback_rate) && t.playback_rate >= 0.25 ? t.playback_rate : 1.0;
+        if (Math.abs((video.playbackRate || 1.0) - rate) > 0.03) {
+          video.playbackRate = rate;
+        }
+        if (t.is_playing && video.paused) {
+          video.play().catch(() => {});
+        } else if (!t.is_playing && !video.paused) {
+          video.pause();
+        }
+        if (Number.isFinite(t.position) && Math.abs((video.currentTime || 0) - t.position) > 0.75) {
+          try {
+            video.currentTime = t.position;
+          } catch {}
+        }
+      }
+    }
+
     // Smooth 60fps Lyric Transition & Karaoke Highlight
     updateLyricWindow(t.line_idx, t.break_hold);
     updateKaraokeVisual(t.line_idx, t.line_progress, t.word_idx);
@@ -1183,13 +1286,22 @@ async function subscribeBackendEvents() {
     state.track = payload;
     if (!payload.is_internal) {
       state.internalVideoActive = false;
+      stopVideoElement();
+      if (state.config?.display_mode === 1) {
+        $("video-loading-label").classList.remove("hidden");
+      }
     }
     state.lyrics = null;
     state.translation = null;
+    $("lyric-stage").classList.remove("has-subtitles");
     clearLyricViewport();
     updateTrackHeader();
     updateWrongButtonVisibility();
     updateLyricWindow(-1, false);
+  });
+
+  await listen("mirror-video-ready", ({ payload }) => {
+    if (payload) playMirrorVideo(payload);
   });
 
   await listen("lyrics-updated", ({ payload }) => {
@@ -1270,6 +1382,7 @@ async function init() {
 
   applyI18n();
   applyVisualConfig();
+  refreshTranslationBindings();
   updateTrackHeader();
   updatePlaylistPill();
   updateWrongButtonVisibility();

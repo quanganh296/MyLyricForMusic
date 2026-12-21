@@ -81,6 +81,7 @@
       <aside class="video-pane hidden" id="video-pane">
         <img id="video-thumb" class="video-thumb-fallback hidden" alt="" />
         <video id="video-player" playsinline></video>
+        <div id="video-loading-label" class="video-loading-label hidden" data-i18n="video_loading">Đang tải video MV...</div>
       </aside>
     </main>
 
@@ -113,9 +114,6 @@
           <svg viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
         </button>
         <button class="ctrl-btn" id="btn-fwd10" title="+10s">+10s</button>
-        <button class="ctrl-btn" id="btn-next-track" title="Next Track">
-          <svg viewBox="0 0 24 24"><polygon points="3 5 11 12 3 19 3 5"/><polygon points="13 5 21 12 13 19 13 5"/></svg>
-        </button>
       </div>
 
       <div class="bottom-right">
@@ -321,6 +319,10 @@
           <div class="form-row">
             <label data-i18n="target_lang_label">Dịch sang ngôn ngữ</label>
             <select class="field-select" id="cfg-target-lang"></select>
+          </div>
+          <div class="form-col">
+            <label data-i18n="proxy_url_label">URL Proxy dùng chung (Cloudflare Worker — không cần API Key)</label>
+            <input type="text" class="field-input" id="cfg-proxy-url" placeholder="https://lyricoverlay-proxy.<you>.workers.dev" />
           </div>
           <div class="form-col">
             <label data-i18n="groq_key_label">Groq API Key</label>

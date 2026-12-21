@@ -403,14 +403,32 @@ impl RemixSyncEngine {
         self.released_breaks.clear();
         self.breaks = detect_instrumental_breaks(lines, 5.5);
 
-        if !self.enabled || self.version_kind == "original" {
-            // Strict original track reset!
+        if !self.enabled {
             self.tempo_scale = 1.0;
             return;
         }
 
         if let Some(st) = saved_tempo {
             self.tempo_scale = st.clamp(0.75, 1.38);
+            return;
+        }
+
+        if self.version_kind == "original" {
+            // Even when title didn't say "Speed Up"/"Slowed", auto-detect clear tempo-shifted uploads
+            // (ratio clearly outside 0.92..1.08), otherwise strictly keep 1.00x for original songs!
+            if track_duration > 45.0 && lrc_duration > 45.0 {
+                let ratio = lrc_duration / track_duration;
+                if (1.09..=1.35).contains(&ratio) {
+                    self.version_kind = "speed_up".to_string();
+                    self.tempo_scale = ratio;
+                    return;
+                } else if (0.76..=0.91).contains(&ratio) {
+                    self.version_kind = "slowed".to_string();
+                    self.tempo_scale = ratio;
+                    return;
+                }
+            }
+            self.tempo_scale = 1.0;
             return;
         }
 
@@ -449,14 +467,13 @@ impl RemixSyncEngine {
         &self.version_kind
     }
 
-    /// Calibrates tempo_scale and intro_offset from `(media_sec, lrc_sec)` anchors
-    /// obtained from YouTube captions or offline `whisper.cpp` transcription!
+    /// Calibrates tempo_scale and intro_offset automatically from `(media_sec, lrc_sec)` anchors
+    /// obtained from YouTube captions or live vocal-triggered offline `whisper.cpp` transcription!
     pub fn apply_anchors(&mut self, anchors: &[(f64, f64)]) {
         if anchors.is_empty() {
             return;
         }
-        if anchors.len() == 1 || self.version_kind == "original" {
-            // Compute median offset `(lrc_t - media_t)` while keeping 1.00x for original songs
+        if anchors.len() == 1 || !self.enabled {
             let mut offsets: Vec<f64> = anchors.iter().map(|&(m, l)| l - m).collect();
             offsets.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = offsets[offsets.len() / 2];
@@ -466,13 +483,13 @@ impl RemixSyncEngine {
             return;
         }
 
-        // Pairwise slope estimation for remix/speed-up/slowed
+        // Pairwise slope estimation across vocal anchors: automatically locks exact song speed!
         let mut slopes = Vec::new();
         for i in 0..anchors.len() {
             for j in (i + 1)..anchors.len() {
                 let dm = anchors[j].0 - anchors[i].0;
                 let dl = anchors[j].1 - anchors[i].1;
-                if dm.abs() >= 3.0 && dl.abs() >= 2.0 {
+                if dm.abs() >= 3.5 && dl.abs() >= 2.5 {
                     let s = dl / dm;
                     if (0.74..=1.38).contains(&s) {
                         slopes.push(s);
@@ -482,8 +499,24 @@ impl RemixSyncEngine {
         }
         if !slopes.is_empty() {
             slopes.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            self.tempo_scale = slopes[slopes.len() / 2].clamp(0.75, 1.38);
+            let med_slope = slopes[slopes.len() / 2].clamp(0.75, 1.38);
+            if self.version_kind == "original" {
+                // Keep exact 1.00x on natural songs, only auto-adjust if song is genuinely sped up / slowed (>4% drift)
+                if (med_slope - 1.0).abs() > 0.045 {
+                    self.tempo_scale = med_slope;
+                    self.version_kind = if med_slope > 1.0 {
+                        "speed_up".to_string()
+                    } else {
+                        "slowed".to_string()
+                    };
+                } else {
+                    self.tempo_scale = 1.0;
+                }
+            } else {
+                self.tempo_scale = med_slope;
+            }
         }
+
         let mut offsets: Vec<f64> = anchors
             .iter()
             .map(|&(m, l)| (l / self.tempo_scale) - m)
@@ -729,15 +762,18 @@ pub struct AcoustIdMatch {
     pub score: f64,
 }
 
-/// Queries AcoustID API with pure-Rust Chromaprint fingerprint to identify the true original song!
+/// Queries AcoustID API (via Cloudflare Shared Proxy first if configured, else personal API key)
+/// with pure-Rust Chromaprint fingerprint to identify the true original song!
 pub async fn lookup_acoustid(
     client: &reqwest::Client,
+    proxy_url: &str,
     api_key: &str,
     pcm_16k: &[i16],
     duration_hint: f64,
 ) -> Option<AcoustIdMatch> {
+    let proxy = proxy_url.trim();
     let key = api_key.trim();
-    if key.is_empty() {
+    if proxy.is_empty() && key.is_empty() {
         return None;
     }
     let fingerprint = compute_chromaprint(pcm_16k)?;
@@ -747,24 +783,41 @@ pub async fn lookup_acoustid(
         (pcm_16k.len() / SAMPLE_RATE).max(15) as u32
     };
 
-    let form = [
-        ("client", key),
-        ("duration", &dur_int.to_string()),
-        ("fingerprint", &fingerprint),
-        ("meta", "recordings+releasegroups"),
-    ];
-
-    let resp = client
-        .post("https://api.acoustid.org/v2/lookup")
-        .form(&form)
-        .timeout(std::time::Duration::from_secs(7))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json = resp.json::<serde_json::Value>().await.ok()?;
+    let json: serde_json::Value = if !proxy.is_empty() {
+        let endpoint = format!("{}/v1/acoustid", proxy.trim_end_matches('/'));
+        let resp = client
+            .post(&endpoint)
+            .json(&serde_json::json!({
+                "fingerprint": fingerprint,
+                "duration": dur_int,
+            }))
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()?
+    } else {
+        let form = [
+            ("client", key),
+            ("duration", &dur_int.to_string()),
+            ("fingerprint", &fingerprint),
+            ("meta", "recordings+releasegroups"),
+        ];
+        let resp = client
+            .post("https://api.acoustid.org/v2/lookup")
+            .form(&form)
+            .timeout(std::time::Duration::from_secs(7))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()?
+    };
     if json.get("status").and_then(|v| v.as_str()) != Some("ok") {
         return None;
     }

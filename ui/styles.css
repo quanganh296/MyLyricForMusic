@@ -51,6 +51,10 @@ button {
   outline: none;
 }
 
+.hidden {
+  display: none !important;
+}
+
 /* Main Frosted Container */
 #app-shell {
   position: relative;
@@ -338,13 +342,13 @@ button {
   left: 0;
   right: 0;
   top: 50%;
-  padding: 2px 6px;
+  padding: 2px 10px;
   transform-origin: center center;
   will-change: transform, opacity;
   transition:
-    transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 260ms ease;
+    transform var(--glide-ms, 340ms) cubic-bezier(0.22, 1, 0.36, 1),
+    opacity var(--glide-ms, 300ms) cubic-bezier(0.22, 1, 0.36, 1),
+    color 240ms ease;
   pointer-events: none;
 }
 
@@ -353,28 +357,57 @@ button {
 
 .lyric-item .line-main {
   font-size: var(--font-size);
-  line-height: 1.32;
+  line-height: 1.28;
   font-weight: 500;
   letter-spacing: -0.01em;
-  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.72), 0 0 2px rgba(0, 0, 0, 0.65);
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.78), 0 0 3px rgba(0, 0, 0, 0.70);
   word-break: break-word;
 }
 
 .lyric-item .line-romaji {
-  margin-top: 2px;
-  font-size: calc(var(--font-size) * 0.56);
-  color: rgba(203, 213, 225, 0.62);
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.72);
+  margin-top: 3px;
+  font-size: calc(var(--font-size) * 0.80);
+  line-height: 1.25;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: rgba(241, 245, 249, 0.92);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.80);
   display: none;
 }
 
 .lyric-item .line-trans {
-  margin-top: 3px;
-  font-size: calc(var(--font-size) * 0.66);
-  font-weight: 400;
-  color: rgba(226, 232, 240, 0.76);
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.75);
+  margin-top: 14px;
+  font-size: calc(var(--font-size) * 0.92);
+  line-height: 1.32;
+  font-weight: 600;
+  color: #f8fafc;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.82), 0 0 3px rgba(0, 0, 0, 0.72);
   display: none;
+}
+
+/* Translated subtitle stage layout (clean spacious breathing room: Original + Romaji, gap, Translation) */
+.lyric-stage.has-subtitles {
+  --step-y: calc(var(--font-size) * 5.0);
+}
+
+.lyric-stage.has-subtitles .lyric-item.slot-prev2,
+.lyric-stage.has-subtitles .lyric-item.slot-next2 {
+  opacity: 0;
+}
+
+.lyric-stage.has-subtitles .lyric-item.slot-prev,
+.lyric-stage.has-subtitles .lyric-item.slot-next {
+  opacity: 0.24;
+  transform: translate3d(0, calc(-50% - var(--step-y)), 0) scale(0.76);
+}
+
+.lyric-stage.has-subtitles .lyric-item.slot-next {
+  transform: translate3d(0, calc(-50% + var(--step-y)), 0) scale(0.76);
+}
+
+.lyric-stage.has-subtitles .lyric-item.slot-active .line-main {
+  color: #ffffff;
+  font-weight: 600;
 }
 
 /* Slot positions: old line shrinks & glides up, new line glides up & grows, upcoming waits gently */
@@ -543,11 +576,19 @@ button {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0.82;
+  opacity: 0.85;
 }
 
-.video-thumb-fallback.hidden {
-  display: none;
+.video-loading-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  background: rgba(8, 10, 14, 0.58);
+  pointer-events: none;
 }
 
 /* Bottom Controls Bar (ALWAYS VISIBLE except in Pill/Dock mode) */

@@ -386,10 +386,23 @@ mod win_gsmtc {
             }
         }
 
+        // Browser GSMTC thumbnails on Windows often capture unrelated browser/editor tabs instead of
+        // the YouTube MV itself. Only use GSMTC thumbnail for dedicated native music apps (Spotify, etc.).
+        let app_low = snap.app_id.to_lowercase();
+        let is_browser = app_low.contains("chrome")
+            || app_low.contains("edge")
+            || app_low.contains("brave")
+            || app_low.contains("firefox")
+            || app_low.contains("opera")
+            || app_low.contains("vivaldi");
         let thumb_key = format!("{}|{}", snap.title, snap.artist);
         if !snap.title.is_empty() && thumb_key != *last_thumb_key {
             *last_thumb_key = thumb_key;
-            *cached_thumb = read_thumbnail_data_url(session);
+            *cached_thumb = if is_browser {
+                None
+            } else {
+                read_thumbnail_data_url(session)
+            };
         }
         snap.thumbnail_data_url = cached_thumb.clone();
         snap

@@ -67,14 +67,26 @@ pub struct SyncTickPayload {
     pub lrc_time: f64,
     pub duration: f64,
     pub is_playing: bool,
+    pub playback_rate: f64,
     pub line_idx: i32,
     pub line_progress: f64,
+    pub line_span_sec: f64,
     pub word_idx: i32,
     pub break_hold: bool,
     pub mode_badge: String,
     pub dsp_state: String,
     pub bpm: Option<f64>,
     pub debug: Option<SyncDebugInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorVideoPayload {
+    pub video_id: String,
+    pub title: String,
+    pub thumbnail: String,
+    pub stream_url: String,
+    pub is_hls: bool,
+    pub duration: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +108,7 @@ pub struct EngineCapabilities {
     pub whisper_model_ready: bool,
     pub whisper_cli_ready: bool,
     pub ytdlp_ready: bool,
+    pub proxy_configured: bool,
     pub groq_configured: bool,
     pub acoustid_configured: bool,
 }
@@ -335,7 +348,18 @@ async fn run_track_lyric_pipeline(
         }
     }
 
-    let (saved_tempo, auto_remix, enable_trans, enable_rom, use_llm, target_lang, groq_key, groq_model) = {
+    let (
+        saved_tempo,
+        auto_remix,
+        enable_trans,
+        enable_rom,
+        use_llm,
+        target_lang,
+        proxy_url,
+        groq_key,
+        groq_model,
+        want_video_mirror,
+    ) = {
         let cfg = state.config.lock().unwrap();
         (
             cfg.track_tempos.get(&track_key).copied(),
@@ -344,10 +368,25 @@ async fn run_track_lyric_pipeline(
             cfg.enable_romanization,
             cfg.enable_llm_translation,
             cfg.translate_lang.clone(),
+            cfg.proxy_url.clone(),
             cfg.groq_api_key.clone(),
             cfg.groq_model.clone(),
+            cfg.display_mode == 1 || (cfg.display_mode == 3 && cfg.karaoke_show_video),
         )
     };
+
+    // Auto-resolve the real YouTube MV stream (muted & synced!) whenever Video mode is active on an external track!
+    let is_internal_now = state.internal_player.lock().unwrap().active;
+    if want_video_mirror && !is_internal_now {
+        spawn_mirror_video_resolver(
+            app.clone(),
+            Arc::clone(&state),
+            gen_id,
+            parsed.title.clone(),
+            parsed.primary_artist().to_string(),
+            video_id.clone(),
+        );
+    }
 
     if let Some(res) = result.clone() {
         {
@@ -385,6 +424,7 @@ async fn run_track_lyric_pipeline(
                     &t_title,
                     &t_artist,
                     &target_lang,
+                    &proxy_url,
                     &groq_key,
                     &groq_model,
                     use_llm,
@@ -408,27 +448,105 @@ async fn run_track_lyric_pipeline(
         let _ = app.emit("lyrics-updated", Option::<LyricsResult>::None);
     }
 
-    // Background Smart Audio Intelligence (AcoustID fingerprint + Offline whisper.cpp alignment/ID)
+    // Background Smart Audio Intelligence:
+    // Vocal-triggered 2-stage AcoustID + offline Whisper alignment so lyric speed & intro offset auto-lock to the song!
     let needs_id = result.as_ref().map(|r| r.uncertain || r.lines.is_empty()).unwrap_or(true);
-    let needs_remix_align = result
-        .as_ref()
-        .map(|r| r.version_kind != "original" && r.caption_anchors.is_empty())
-        .unwrap_or(false);
+    let has_anchors = result.as_ref().map(|r| r.caption_anchors.len() >= 2).unwrap_or(false);
 
-    if needs_id || needs_remix_align {
+    if needs_id || (auto_remix && !has_anchors) {
         let app_ai = app.clone();
         let state_ai = Arc::clone(&state);
         let vid_clone = video_id.clone();
         let vkind = parsed.version_kind.clone();
         tokio::spawn(async move {
-            // Wait ~8s to collect live WASAPI audio of the opening song / vocals
-            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            // Stage 1: wait until WASAPI hears >= 3.5s of actual singing vocals (or max 12s fallback)
+            let mut vocal_ticks = 0u32;
+            for tick in 0..24u32 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
+                    return;
+                }
+                let dsp_s = state_ai.dsp.lock().unwrap().snapshot();
+                if dsp_s.vocal_active {
+                    vocal_ticks += 1;
+                }
+                if vocal_ticks >= 7 && tick >= 10 {
+                    break;
+                }
+            }
+            let anchors_1 = run_audio_intelligence_pass(
+                app_ai.clone(),
+                Arc::clone(&state_ai),
+                gen_id,
+                duration,
+                vid_clone.clone(),
+                vkind.clone(),
+                needs_id,
+                Vec::new(),
+            )
+            .await;
+
+            // Stage 2: 14s later, run a second quick vocal probe if we want a 2-point tempo slope check!
             if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                 return;
             }
-            run_audio_intelligence_pass(app_ai, state_ai, gen_id, duration, vid_clone, vkind, needs_id).await;
+            if anchors_1.len() < 3 {
+                tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+                if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
+                    return;
+                }
+                let _ = run_audio_intelligence_pass(
+                    app_ai,
+                    state_ai,
+                    gen_id,
+                    duration,
+                    vid_clone,
+                    vkind,
+                    false,
+                    anchors_1,
+                )
+                .await;
+            }
         });
     }
+}
+
+fn spawn_mirror_video_resolver(
+    app: AppHandle,
+    state: Arc<AppState>,
+    gen_id: u64,
+    clean_title: String,
+    primary_artist: String,
+    video_id: String,
+) {
+    tokio::spawn(async move {
+        let query = if !video_id.trim().is_empty() {
+            video_id
+        } else if !primary_artist.trim().is_empty() {
+            format!("{} {} official mv", clean_title.trim(), primary_artist.trim())
+        } else {
+            format!("{} official mv", clean_title.trim())
+        };
+        if query.trim().len() < 3 {
+            return;
+        }
+        if let Ok(resolved) = resolve_youtube_video(&state.base_dir, &query).await {
+            if state.generation_id.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            if !resolved.stream_url.is_empty() {
+                let payload = MirrorVideoPayload {
+                    video_id: resolved.video_id,
+                    title: resolved.title,
+                    thumbnail: resolved.thumbnail,
+                    stream_url: resolved.stream_url,
+                    is_hls: resolved.is_hls,
+                    duration: resolved.duration,
+                };
+                let _ = app.emit("mirror-video-ready", &payload);
+            }
+        }
+    });
 }
 
 async fn run_audio_intelligence_pass(
@@ -439,18 +557,20 @@ async fn run_audio_intelligence_pass(
     video_id: String,
     version_kind: String,
     needs_song_id: bool,
-) {
+    mut prev_anchors: Vec<(f64, f64)>,
+) -> Vec<(f64, f64)> {
     let (pcm, start_pos) = {
         let ring = state.pcm_ring.lock().unwrap();
         ring.snapshot_last(14.0)
     };
     if pcm.len() < audio_dsp::SAMPLE_RATE * 5 {
-        return;
+        return prev_anchors;
     }
 
     let (
         en_fp,
         en_whisper,
+        proxy_url,
         acoustid_key,
         whisper_model,
         groq_key,
@@ -464,6 +584,7 @@ async fn run_audio_intelligence_pass(
         (
             cfg.enable_audio_fingerprint,
             cfg.enable_whisper_align,
+            cfg.proxy_url.clone(),
             cfg.acoustid_api_key.clone(),
             cfg.whisper_model_path.clone(),
             cfg.groq_api_key.clone(),
@@ -475,11 +596,11 @@ async fn run_audio_intelligence_pass(
         )
     };
 
-    // 1. Pure-Rust AcoustID Audio Fingerprint Identification (when missing or uncertain)
-    if needs_song_id && en_fp && !acoustid_key.trim().is_empty() {
-        if let Some(aid) = lookup_acoustid(&state.http, &acoustid_key, &pcm, duration).await {
+    // 1. Pure-Rust AcoustID Audio Fingerprint Identification (Cloudflare Proxy or personal key)
+    if needs_song_id && en_fp && (!proxy_url.trim().is_empty() || !acoustid_key.trim().is_empty()) {
+        if let Some(aid) = lookup_acoustid(&state.http, &proxy_url, &acoustid_key, &pcm, duration).await {
             if state.generation_id.load(Ordering::SeqCst) != gen_id {
-                return;
+                return prev_anchors;
             }
             if let Some(mut res) = state
                 .provider
@@ -487,7 +608,7 @@ async fn run_audio_intelligence_pass(
                 .await
             {
                 if state.generation_id.load(Ordering::SeqCst) != gen_id {
-                    return;
+                    return prev_anchors;
                 }
                 if !res.lines.is_empty() && !res.uncertain {
                     res.identified_by_fingerprint = true;
@@ -513,6 +634,7 @@ async fn run_audio_intelligence_pass(
                             &res.title,
                             &res.artist,
                             &target_lang,
+                            &proxy_url,
                             &groq_key,
                             &groq_model,
                             use_llm,
@@ -525,14 +647,14 @@ async fn run_audio_intelligence_pass(
                             }
                         }
                     }
-                    return;
+                    return prev_anchors;
                 }
             }
         }
     }
 
     // 2. Offline whisper.cpp (ggml-base.bin) or Groq Whisper fallback ->
-    //    either identify song by sung opening lines OR align Remix tempo/intro anchors!
+    //    identify song by sung vocals OR auto-calibrate exact lyric speed & offset!
     if en_whisper {
         let segs = transcribe_opening_audio(
             &state.http,
@@ -544,7 +666,7 @@ async fn run_audio_intelligence_pass(
         )
         .await;
         if state.generation_id.load(Ordering::SeqCst) != gen_id || segs.is_empty() {
-            return;
+            return prev_anchors;
         }
 
         let current_opt = state.current_lyrics.lock().unwrap().clone();
@@ -556,7 +678,7 @@ async fn run_audio_intelligence_pass(
                 .await
             {
                 if state.generation_id.load(Ordering::SeqCst) != gen_id {
-                    return;
+                    return prev_anchors;
                 }
                 {
                     let mut eng = state.remix_engine.lock().unwrap();
@@ -583,6 +705,7 @@ async fn run_audio_intelligence_pass(
                         &res.title,
                         &res.artist,
                         &target_lang,
+                        &proxy_url,
                         &groq_key,
                         &groq_model,
                         use_llm,
@@ -597,14 +720,15 @@ async fn run_audio_intelligence_pass(
                 }
             }
         } else if let Some(existing) = current_opt {
-            // Calibrate Remix tempo & intro offset from heard vocals vs LRC lines!
-            let (score, anchors) = match_opening_lyrics_to_lrc(&segs, &existing.lines);
-            if score >= 0.48 && !anchors.is_empty() {
+            let (score, new_anchors) = match_opening_lyrics_to_lrc(&segs, &existing.lines);
+            if score >= 0.48 && !new_anchors.is_empty() {
+                prev_anchors.extend(new_anchors);
                 let mut eng = state.remix_engine.lock().unwrap();
-                eng.apply_anchors(&anchors);
+                eng.apply_anchors(&prev_anchors);
             }
         }
     }
+    prev_anchors
 }
 
 // ============================================================================
@@ -627,6 +751,7 @@ fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> BootstrapState {
         whisper_model_ready: resolve_whisper_model(&state.base_dir, &cfg.whisper_model_path).is_some(),
         whisper_cli_ready: resolve_whisper_cli(&state.base_dir).is_some(),
         ytdlp_ready: resolve_ytdlp_bin(&state.base_dir).is_some(),
+        proxy_configured: !cfg.proxy_url.trim().is_empty(),
         groq_configured: !cfg.groq_api_key.trim().is_empty(),
         acoustid_configured: !cfg.acoustid_api_key.trim().is_empty(),
     };
@@ -658,6 +783,7 @@ async fn update_config(
         let tc = guard.translate_lang != new_config.translate_lang
             || guard.enable_translation != new_config.enable_translation
             || guard.enable_llm_translation != new_config.enable_llm_translation
+            || guard.proxy_url != new_config.proxy_url
             || guard.groq_api_key != new_config.groq_api_key;
         *guard = new_config.clone();
         save_config(&state.base_dir, &guard)?;
@@ -701,6 +827,7 @@ async fn update_config(
                         &lyr.title,
                         &lyr.artist,
                         &cfg_t.translate_lang,
+                        &cfg_t.proxy_url,
                         &cfg_t.groq_api_key,
                         &cfg_t.groq_model,
                         cfg_t.enable_llm_translation,
@@ -723,6 +850,7 @@ async fn update_config(
         whisper_model_ready: resolve_whisper_model(&state.base_dir, &new_config.whisper_model_path).is_some(),
         whisper_cli_ready: resolve_whisper_cli(&state.base_dir).is_some(),
         ytdlp_ready: resolve_ytdlp_bin(&state.base_dir).is_some(),
+        proxy_configured: !new_config.proxy_url.trim().is_empty(),
         groq_configured: !new_config.groq_api_key.trim().is_empty(),
         acoustid_configured: !new_config.acoustid_api_key.trim().is_empty(),
     })
@@ -1040,13 +1168,14 @@ async fn select_lyric_candidate(
     let _ = app.emit("lyrics-updated", &chosen);
 
     // Trigger fresh contextual translation for the newly pinned candidate
-    let (en_trans, en_rom, use_llm, lang, groq_key, groq_model) = {
+    let (en_trans, en_rom, use_llm, lang, proxy_url, groq_key, groq_model) = {
         let cfg = state.config.lock().unwrap();
         (
             cfg.enable_translation,
             cfg.enable_romanization,
             cfg.enable_llm_translation,
             cfg.translate_lang.clone(),
+            cfg.proxy_url.clone(),
             cfg.groq_api_key.clone(),
             cfg.groq_model.clone(),
         )
@@ -1064,6 +1193,7 @@ async fn select_lyric_candidate(
                 &lyr_c.title,
                 &lyr_c.artist,
                 &lang,
+                &proxy_url,
                 &groq_key,
                 &groq_model,
                 use_llm,
@@ -1223,8 +1353,32 @@ async fn reidentify_from_audio(
         .map(|t| (t.duration, t.video_id.clone()))
         .unwrap_or((0.0, String::new()));
     let vkind = state.remix_engine.lock().unwrap().version_kind().to_string();
-    run_audio_intelligence_pass(app, Arc::clone(&state), gen_id, dur, vid, vkind, true).await;
+    let _ = run_audio_intelligence_pass(app, Arc::clone(&state), gen_id, dur, vid, vkind, true, Vec::new()).await;
     Ok("ok".to_string())
+}
+
+#[tauri::command]
+async fn ensure_mirror_video(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if state.internal_player.lock().unwrap().active {
+        return Ok(());
+    }
+    let Some(tr) = state.current_track.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    let gen_id = state.generation_id.load(Ordering::SeqCst);
+    let parsed = parse_track_metadata(&tr.raw_title, &tr.artist, None);
+    spawn_mirror_video_resolver(
+        app,
+        Arc::clone(&state),
+        gen_id,
+        parsed.title.clone(),
+        parsed.primary_artist().to_string(),
+        tr.video_id,
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -1509,6 +1663,7 @@ fn main() {
             apply_manual_lyrics,
             apply_candidate_direct,
             reidentify_from_audio,
+            ensure_mirror_video,
             get_audio_and_battery,
             set_master_volume,
             set_master_mute,
@@ -1836,14 +1991,14 @@ fn main() {
                             && !st.window_minimized.load(Ordering::Relaxed)
                             && !st.hidden_by_fullscreen.load(Ordering::Relaxed);
 
-                        let (is_playing, raw_pos, duration) = {
+                        let (is_playing, raw_pos, duration, playback_rate) = {
                             let ip = st.internal_player.lock().unwrap();
                             if ip.active {
-                                (ip.playing, ip.position, ip.duration)
+                                (ip.playing, ip.position, ip.duration, 1.0)
                             } else {
                                 let snap = st.media_snap.lock().unwrap();
                                 let pos = st.clock.lock().unwrap().current_position(Instant::now());
-                                (snap.active && snap.is_playing, pos, snap.duration)
+                                (snap.active && snap.is_playing, pos, snap.duration, snap.playback_rate)
                             }
                         };
 
@@ -1908,7 +2063,7 @@ fn main() {
                             enable_beat_hold,
                         );
 
-                        let (line_idx, line_progress, word_idx) = {
+                        let (line_idx, line_progress, line_span_sec, word_idx) = {
                             let lyr_guard = st.current_lyrics.lock().unwrap();
                             if let Some(lyr) = lyr_guard.as_ref() {
                                 let idx = find_lyric_line_index(&lyr.lines, mapped.lrc_time);
@@ -1930,12 +2085,12 @@ fn main() {
                                             if wi == 0 { -1 } else { (wi - 1) as i32 }
                                         })
                                         .unwrap_or(-1);
-                                    (idx, prog, widx)
+                                    (idx, prog, span, widx)
                                 } else {
-                                    (-1, 0.0, -1)
+                                    (-1, 0.0, 3.0, -1)
                                 }
                             } else {
-                                (-1, 0.0, -1)
+                                (-1, 0.0, 3.0, -1)
                             }
                         };
 
@@ -1955,8 +2110,10 @@ fn main() {
                             lrc_time: mapped.lrc_time,
                             duration,
                             is_playing,
+                            playback_rate,
                             line_idx,
                             line_progress,
+                            line_span_sec,
                             word_idx,
                             break_hold: mapped.break_hold,
                             mode_badge: mapped.mode_badge,

@@ -1,5 +1,17 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.1
+- **Cloudflare Worker Proxy + Cache dùng chung cho người dùng phổ thông:**
+  - Bổ sung mã nguồn hoàn chỉnh `cloudflare-worker/` (Cloudflare Workers + KV Cache dùng chung + giới hạn chống spam theo IP) cho phép người dùng cuối sử dụng dịch lời AI (Groq) và nhận diện âm thanh (AcoustID) **mà không cần tự tạo hay nhập API Key**.
+  - Cập nhật chuỗi dịch thông minh 4 tầng: Cache đĩa cục bộ → Cloudflare Shared Proxy → Groq trực tiếp dùng model mới **`qwen/qwen3.8-27b`** (`openai/gpt-oss-120b` / `openai/gpt-oss-20b` + tự động dò model hoạt động nếu Groq đổi tên model) → Bộ dịch miễn phí không cần Key đa nguồn (`Google gtx` → `Google dict-chrome-ex` → `MyMemory`).
+- **Giao diện hiển thị lời dịch + phiên âm kiểu phụ đề MV rõ đẹp:**
+  - Hiển thị lời gốc và phiên âm (Romaji/Pinyin) gắn sát nhau phía trên, khoảng thoáng sạch sẽ ở giữa, và câu dịch nổi bật sắc nét phía dưới (không chồng lấn dòng trước/sau).
+  - Sửa lỗi nút Phát/Tạm dừng hiện đồng thời cả 2 biểu tượng và xóa nút `>>` thừa ở ngoài cùng bên phải thanh điều khiển dưới.
+- **Sửa lỗi chế độ Video hiển thị nhầm ảnh cửa sổ app khác:**
+  - Chặn ảnh chụp tab trình duyệt từ GSMTC; khi mở chế độ `Video` với nhạc từ Chrome/Edge/Spotify, tự động tìm và phát trực tiếp **video MV YouTube thật (tắt tiếng, đồng bộ thời gian & tốc độ phát)** ngay trong khung video.
+- **Tốc độ lời tự động thích ứng theo bài hát:**
+  - Nâng cấp căn nhịp Whisper kích hoạt đúng lúc có giọng hát (2 chặng) để tự tính chuẩn độ lệch vào lời và tự khóa tốc độ bài hát (kể cả Speed Up / Slowed / Remix không ghi rõ trong tiêu đề) kết hợp điều chỉnh tốc độ hiệu ứng lướt chữ mượt theo nhịp bài.
+
 ## v1.0.0-Rust
 - **Viết lại toàn diện bằng Rust + Tauri v2 (`LyricOverlay.exe`):**
   - Chuyển toàn bộ lõi từ Python/PyQt6 sang **Rust native + WebView2 (Tauri v2)** — loại bỏ hoàn toàn lỗi `Failed to load Python DLL`, giảm mạnh bộ nhớ và khởi động tức thì, file thực thi gọn nhẹ.

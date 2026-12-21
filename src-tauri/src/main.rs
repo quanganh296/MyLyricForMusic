@@ -2202,12 +2202,13 @@ fn main() {
                 });
             }
 
-            // 4) Fullscreen Auto-Hide + Active Audio Device Monitor (gentle 2.5s tick)
+            // 4) Fullscreen Auto-Hide + Active Audio Device Monitor (gentle 2.2s tick)
             {
                 let st = Arc::clone(&state_for_setup);
                 let app_h = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut ticks: u64 = 0;
+                    let mut fs_streak: u8 = 0;
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
                         ticks += 1;
@@ -2218,20 +2219,29 @@ fn main() {
                             st.window_minimized.store(min_now, Ordering::Relaxed);
 
                             #[cfg(windows)]
-                            if auto_hide {
+                            if auto_hide && !st.update_required.load(Ordering::Relaxed) {
                                 if let Ok(hwnd) = w.hwnd() {
                                     let other_fs = win_native::is_other_app_fullscreen(hwnd.0 as isize);
                                     let was_hidden = st.hidden_by_fullscreen.load(Ordering::Relaxed);
-                                    if other_fs && !was_hidden && st.window_visible.load(Ordering::Relaxed) {
-                                        st.hidden_by_fullscreen.store(true, Ordering::Relaxed);
-                                        let _ = w.hide();
-                                    } else if !other_fs && was_hidden {
-                                        st.hidden_by_fullscreen.store(false, Ordering::Relaxed);
-                                        if st.window_visible.load(Ordering::Relaxed) {
-                                            let _ = w.show();
+                                    if other_fs {
+                                        fs_streak = fs_streak.saturating_add(1);
+                                        // Require 2 consecutive detections so brief window/tab transitions NEVER flicker!
+                                        if fs_streak >= 2 && !was_hidden && st.window_visible.load(Ordering::Relaxed) {
+                                            st.hidden_by_fullscreen.store(true, Ordering::Relaxed);
+                                            let _ = w.hide();
+                                        }
+                                    } else {
+                                        fs_streak = 0;
+                                        if was_hidden {
+                                            st.hidden_by_fullscreen.store(false, Ordering::Relaxed);
+                                            if st.window_visible.load(Ordering::Relaxed) {
+                                                let _ = w.show();
+                                            }
                                         }
                                     }
                                 }
+                            } else {
+                                fs_streak = 0;
                             }
                         }
 

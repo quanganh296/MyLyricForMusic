@@ -59,7 +59,8 @@ mod imp {
     };
     use windows::Win32::Foundation::{BOOL, HWND, RECT};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
+        DwmSetWindowAttribute, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWM_WINDOW_CORNER_PREFERENCE,
     };
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -79,14 +80,15 @@ mod imp {
         HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-        MOD_SHIFT, VK_DOWN, VK_G, VK_LEFT, VK_RIGHT,
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
+        MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_DOWN, VK_G, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT,
+        VK_RWIN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, PeekMessageW,
-        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, MSG, PM_REMOVE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_HOTKEY, WS_EX_LAYERED,
-        WS_EX_TRANSPARENT,
+        GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+        IsWindowVisible, PeekMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        WM_HOTKEY, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
     };
 
     #[repr(C)]
@@ -126,6 +128,15 @@ mod imp {
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 &pref as *const _ as *const _,
                 std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+
+            // Prevent Windows Alt+Tab Aero Peek from turning the floating overlay invisible while switching apps!
+            let exclude_peek = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_EXCLUDED_FROM_PEEK,
+                &exclude_peek as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
             );
 
             let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
@@ -183,13 +194,28 @@ mod imp {
         }
     }
 
+    /// Returns true ONLY when a genuine fullscreen app (game, YouTube F11/fullscreen, video player)
+    /// occupies the SAME monitor as LyricOverlay. Strictly ignores Windows Alt+Tab / Win+Tab switchers,
+    /// Start/Shell overlays, and normal maximized windows!
     pub fn is_other_app_fullscreen(self_hwnd_raw: isize) -> bool {
         let self_hwnd = HWND(self_hwnd_raw as *mut _);
         unsafe {
+            // Never trigger fullscreen hide while user is holding Alt (Alt+Tab) or Win (Win+Tab)!
+            if GetAsyncKeyState(VK_MENU.0 as i32) < 0
+                || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
+                || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
+            {
+                return false;
+            }
+
             let fg = GetForegroundWindow();
             if fg.0.is_null() || fg == self_hwnd {
                 return false;
             }
+            if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+                return false;
+            }
+
             let mut cls_buf = [0u16; 128];
             let len = GetClassNameW(fg, &mut cls_buf);
             if len > 0 {
@@ -198,28 +224,56 @@ mod imp {
                     .to_string();
                 if matches!(
                     cls.as_str(),
-                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "XamlExplorerHostIslandWindow"
+                        | "MultitaskingViewFrame"
+                        | "TaskSwitcherWnd"
+                        | "TaskSwitcherOverlayWnd"
+                        | "ForegroundStaging"
+                        | "Windows.UI.Core.CoreWindow"
+                        | "Shell_Dim"
+                        | "Shell_LightDismissOverlay"
+                        | "SysShadow"
+                        | "ControlCenterWindow"
+                        | "NotifyIconOverflowWindow"
+                        | "TopLevelWindowForOverflowXamlIsland"
                 ) {
                     return false;
                 }
             }
+
+            // Normal maximized apps keep WS_THICKFRAME (resize border); genuine fullscreen removes it.
+            let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+            if (style & WS_THICKFRAME.0) != 0 {
+                return false;
+            }
+
+            // Only hide if the fullscreen app is on the SAME monitor as LyricOverlay!
+            let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let self_mon = MonitorFromWindow(self_hwnd, MONITOR_DEFAULTTONEAREST);
+            if fg_mon != self_mon {
+                return false;
+            }
+
             let mut win_rect = RECT::default();
             if GetWindowRect(fg, &mut win_rect).is_err() {
                 return false;
             }
-            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            if !GetMonitorInfoW(fg_mon, &mut mi).as_bool() {
                 return false;
             }
             let m = mi.rcMonitor;
-            win_rect.left <= m.left + 2
-                && win_rect.top <= m.top + 2
-                && win_rect.right >= m.right - 2
-                && win_rect.bottom >= m.bottom - 2
+            win_rect.left <= m.left + 1
+                && win_rect.top <= m.top + 1
+                && win_rect.right >= m.right - 1
+                && win_rect.bottom >= m.bottom - 1
         }
     }
 

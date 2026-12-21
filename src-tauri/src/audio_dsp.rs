@@ -240,7 +240,7 @@ impl AudioDspAnalyzer {
                     }
                 }
                 if bpms.len() >= 3 {
-                    bpms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    bpms.sort_by(f64::total_cmp);
                     let med = bpms[bpms.len() / 2];
                     self.bpm_estimate = Some(match self.bpm_estimate {
                         Some(prev) => prev * 0.72 + med * 0.28,
@@ -501,8 +501,15 @@ impl RemixSyncEngine {
             return;
         }
         if anchors.len() == 1 || !self.enabled {
-            let mut offsets: Vec<f64> = anchors.iter().map(|&(m, l)| l - m).collect();
-            offsets.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mut offsets: Vec<f64> = anchors
+                .iter()
+                .map(|&(m, l)| l - m)
+                .filter(|v| v.is_finite())
+                .collect();
+            if offsets.is_empty() {
+                return;
+            }
+            offsets.sort_by(f64::total_cmp);
             let med = offsets[offsets.len() / 2];
             if med.abs() <= 75.0 {
                 self.intro_offset = med;
@@ -519,14 +526,14 @@ impl RemixSyncEngine {
                 let dl = anchors[j].1 - anchors[i].1;
                 if dm.abs() >= 3.5 && dl.abs() >= 2.5 {
                     let s = dl / dm;
-                    if (0.74..=1.38).contains(&s) {
+                    if s.is_finite() && (0.74..=1.38).contains(&s) {
                         slopes.push(s);
                     }
                 }
             }
         }
         if !slopes.is_empty() {
-            slopes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            slopes.sort_by(f64::total_cmp);
             let med_slope = slopes[slopes.len() / 2].clamp(0.75, 1.38);
             if self.version_kind == "original" {
                 // Keep exact 1.00x on natural songs, only auto-adjust if song is genuinely sped up / slowed (>4% drift)
@@ -548,8 +555,12 @@ impl RemixSyncEngine {
         let mut offsets: Vec<f64> = anchors
             .iter()
             .map(|&(m, l)| (l / self.tempo_scale) - m)
+            .filter(|v| v.is_finite())
             .collect();
-        offsets.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if offsets.is_empty() {
+            return;
+        }
+        offsets.sort_by(f64::total_cmp);
         let med_off = offsets[offsets.len() / 2];
         if med_off.abs() <= 75.0 {
             self.intro_offset = med_off;
@@ -981,9 +992,11 @@ pub async fn transcribe_opening_audio(
     if pcm_16k.len() < SAMPLE_RATE * 4 {
         return Vec::new();
     }
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = base_dir.join("cache");
     let _ = fs::create_dir_all(&tmp_dir);
-    let wav_path = tmp_dir.join("tmp_whisper_probe.wav");
+    let wav_path = tmp_dir.join(format!("tmp_whisper_probe_{seq}.wav"));
     if write_wav_16k_mono(&wav_path, pcm_16k).is_err() {
         return Vec::new();
     }
@@ -993,8 +1006,8 @@ pub async fn transcribe_opening_audio(
         resolve_whisper_cli(base_dir),
         resolve_whisper_model(base_dir, whisper_model_cfg),
     ) {
-        let out_prefix = tmp_dir.join("tmp_whisper_out");
-        let json_path = tmp_dir.join("tmp_whisper_out.json");
+        let out_prefix = tmp_dir.join(format!("tmp_whisper_out_{seq}"));
+        let json_path = tmp_dir.join(format!("tmp_whisper_out_{seq}.json"));
         let _ = fs::remove_file(&json_path);
 
         let mut cmd = Command::new(&cli);
@@ -1149,171 +1162,187 @@ pub fn spawn_wasapi_loopback(
     std::thread::Builder::new()
         .name("lyric-wasapi-loopback".to_string())
         .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
             let start_instant = std::time::Instant::now();
 
             loop {
-                // Sleep completely with 0% CPU whenever paused, hidden, or disabled!
-                if !active_flag.load(Ordering::Relaxed) {
-                    if let Ok(mut dsp) = dsp_shared.lock() {
-                        dsp.last_snapshot.loopback_running = false;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(160));
-                    continue;
-                }
-
-                unsafe {
-                    let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    else {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
-                    };
-                    let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
-                    };
-                    let Ok(audio_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
-                    };
-                    let Ok(mix_ptr) = audio_client.GetMixFormat() else {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
-                    };
-
-                    let wfx: WAVEFORMATEX = *mix_ptr;
-                    let src_rate = wfx.nSamplesPerSec.max(8000) as usize;
-                    let channels = wfx.nChannels.max(1) as usize;
-                    let bits = wfx.wBitsPerSample;
-                    let is_float = if wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-                        true
-                    } else if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
-                        let ext = &*(mix_ptr as *const WAVEFORMATEXTENSIBLE);
-                        ext.SubFormat.data1 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_D1
-                    } else {
-                        false
-                    };
-                    let is_pcm16 = !is_float && (wfx.wFormatTag == WAVE_FORMAT_PCM || bits == 16);
-
-                    let init_res = audio_client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        10_000_000, // 1s buffer
-                        0,
-                        mix_ptr,
-                        None,
-                    );
-                    CoTaskMemFree(Some(mix_ptr as *const _));
-
-                    if init_res.is_err() {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
-                    }
-                    let Ok(cap_client) = audio_client.GetService::<IAudioCaptureClient>() else {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
-                    };
-                    if audio_client.Start().is_err() {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        continue;
+                let iter_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Sleep completely with 0% CPU whenever paused, hidden, or disabled!
+                    if !active_flag.load(Ordering::Relaxed) {
+                        if let Ok(mut dsp) = dsp_shared.lock() {
+                            dsp.last_snapshot.loopback_running = false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(160));
+                        return;
                     }
 
-                    let mut mono_16k: Vec<f32> = Vec::with_capacity(2048);
-                    let mut resample_phase: f64 = 0.0;
-                    let step = src_rate as f64 / SAMPLE_RATE as f64;
-
-                    while active_flag.load(Ordering::Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_millis(24));
-
-                        let Ok(mut packet_len) = cap_client.GetNextPacketSize() else {
-                            // Device likely invalidated (headphones plugged/unplugged): break & rebind!
-                            break;
+                    unsafe {
+                        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        else {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
                         };
-                        mono_16k.clear();
+                        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
+                        };
+                        let Ok(audio_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
+                        };
+                        let Ok(mix_ptr) = audio_client.GetMixFormat() else {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
+                        };
 
-                        while packet_len > 0 {
-                            let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                            let mut num_frames: u32 = 0;
-                            let mut flags: u32 = 0;
-                            if cap_client
-                                .GetBuffer(
-                                    &mut data_ptr,
-                                    &mut num_frames,
-                                    &mut flags,
-                                    None,
-                                    None,
-                                )
-                                .is_err()
-                            {
+                        let wfx: WAVEFORMATEX = *mix_ptr;
+                        let src_rate = wfx.nSamplesPerSec.clamp(8000, 384_000) as usize;
+                        let channels = (wfx.nChannels as usize).clamp(1, 16);
+                        let bits = wfx.wBitsPerSample;
+                        let is_float = if wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+                            true
+                        } else if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+                            let ext = &*(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                            ext.SubFormat.data1 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_D1
+                        } else {
+                            false
+                        };
+                        let is_pcm16 = !is_float && (wfx.wFormatTag == WAVE_FORMAT_PCM || bits == 16);
+
+                        let init_res = audio_client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            10_000_000,
+                            0,
+                            mix_ptr,
+                            None,
+                        );
+                        CoTaskMemFree(Some(mix_ptr as *const _));
+
+                        if init_res.is_err() {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
+                        }
+                        let Ok(cap_client) = audio_client.GetService::<IAudioCaptureClient>() else {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
+                        };
+                        if audio_client.Start().is_err() {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            return;
+                        }
+
+                        let mut mono_16k: Vec<f32> = Vec::with_capacity(2048);
+                        let mut resample_phase: f64 = 0.0;
+                        let step = (src_rate as f64 / SAMPLE_RATE as f64).clamp(0.5, 24.0);
+
+                        while active_flag.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(24));
+
+                            let Ok(mut packet_len) = cap_client.GetNextPacketSize() else {
+                                // Device invalidated (BT headphones switched/disconnected): break & rebind cleanly!
                                 break;
-                            }
+                            };
+                            mono_16k.clear();
 
-                            let frames = num_frames as usize;
-                            // AUDCLNT_BUFFERFLAGS_SILENT = 0x2
-                            let silent = (flags & 0x2) != 0 || data_ptr.is_null();
-
-                            if silent {
-                                let out_count = ((frames as f64) / step).floor() as usize;
-                                mono_16k.resize(mono_16k.len() + out_count, 0.0);
-                            } else if is_float && bits == 32 {
-                                let floats = std::slice::from_raw_parts(
-                                    data_ptr as *const f32,
-                                    frames * channels,
-                                );
-                                while (resample_phase as usize) < frames {
-                                    let fi = resample_phase as usize;
-                                    let mut acc = 0.0f32;
-                                    for ch in 0..channels {
-                                        acc += floats[fi * channels + ch];
-                                    }
-                                    mono_16k.push(acc / channels as f32);
-                                    resample_phase += step;
+                            let mut guard_loops = 0u32;
+                            while packet_len > 0 && guard_loops < 32 {
+                                guard_loops += 1;
+                                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                                let mut num_frames: u32 = 0;
+                                let mut flags: u32 = 0;
+                                if cap_client
+                                    .GetBuffer(
+                                        &mut data_ptr,
+                                        &mut num_frames,
+                                        &mut flags,
+                                        None,
+                                        None,
+                                    )
+                                    .is_err()
+                                {
+                                    break;
                                 }
-                                resample_phase -= frames as f64;
-                                if resample_phase < 0.0 {
+
+                                let frames = num_frames as usize;
+                                let silent = (flags & 0x2) != 0
+                                    || data_ptr.is_null()
+                                    || frames == 0
+                                    || frames > 65_536;
+
+                                if !resample_phase.is_finite() || resample_phase < 0.0 {
                                     resample_phase = 0.0;
                                 }
-                            } else if is_pcm16 && bits == 16 {
-                                let ints = std::slice::from_raw_parts(
-                                    data_ptr as *const i16,
-                                    frames * channels,
-                                );
-                                while (resample_phase as usize) < frames {
-                                    let fi = resample_phase as usize;
-                                    let mut acc = 0.0f32;
-                                    for ch in 0..channels {
-                                        acc += ints[fi * channels + ch] as f32 / 32768.0;
+
+                                if silent && frames > 0 && frames <= 65_536 {
+                                    let out_count = ((frames as f64) / step).floor().min(8192.0) as usize;
+                                    mono_16k.resize(mono_16k.len() + out_count, 0.0);
+                                } else if !silent && is_float && bits == 32 {
+                                    let base = data_ptr as *const f32;
+                                    while (resample_phase as usize) < frames {
+                                        let fi = resample_phase as usize;
+                                        let mut acc = 0.0f32;
+                                        for ch in 0..channels {
+                                            let v = std::ptr::read_unaligned(base.add(fi * channels + ch));
+                                            if v.is_finite() {
+                                                acc += v.clamp(-1.0, 1.0);
+                                            }
+                                        }
+                                        mono_16k.push(acc / channels as f32);
+                                        resample_phase += step;
                                     }
-                                    mono_16k.push(acc / channels as f32);
-                                    resample_phase += step;
+                                    resample_phase -= frames as f64;
+                                    if !resample_phase.is_finite() || resample_phase < 0.0 {
+                                        resample_phase = 0.0;
+                                    }
+                                } else if !silent && is_pcm16 && bits == 16 {
+                                    let base = data_ptr as *const i16;
+                                    while (resample_phase as usize) < frames {
+                                        let fi = resample_phase as usize;
+                                        let mut acc = 0.0f32;
+                                        for ch in 0..channels {
+                                            let v = std::ptr::read_unaligned(base.add(fi * channels + ch));
+                                            acc += v as f32 / 32768.0;
+                                        }
+                                        mono_16k.push(acc / channels as f32);
+                                        resample_phase += step;
+                                    }
+                                    resample_phase -= frames as f64;
+                                    if !resample_phase.is_finite() || resample_phase < 0.0 {
+                                        resample_phase = 0.0;
+                                    }
                                 }
-                                resample_phase -= frames as f64;
-                                if resample_phase < 0.0 {
-                                    resample_phase = 0.0;
-                                }
+
+                                let _ = cap_client.ReleaseBuffer(num_frames);
+                                packet_len = cap_client.GetNextPacketSize().unwrap_or(0);
                             }
 
-                            let _ = cap_client.ReleaseBuffer(num_frames);
-                            packet_len = cap_client.GetNextPacketSize().unwrap_or(0);
+                            if !mono_16k.is_empty() {
+                                let now_sec = start_instant.elapsed().as_secs_f64();
+                                if let Ok(mut dsp) = dsp_shared.lock() {
+                                    dsp.analyze_chunk(&mono_16k, now_sec, true);
+                                }
+                                let cur_media_pos =
+                                    media_pos_shared.lock().map(|g| *g).unwrap_or(0.0);
+                                if let Ok(mut ring) = pcm_ring.lock() {
+                                    ring.push_f32(&mono_16k, cur_media_pos);
+                                }
+                            }
                         }
 
-                        if !mono_16k.is_empty() {
-                            let now_sec = start_instant.elapsed().as_secs_f64();
-                            if let Ok(mut dsp) = dsp_shared.lock() {
-                                dsp.analyze_chunk(&mono_16k, now_sec, true);
-                            }
-                            let cur_media_pos =
-                                media_pos_shared.lock().map(|g| *g).unwrap_or(0.0);
-                            if let Ok(mut ring) = pcm_ring.lock() {
-                                ring.push_f32(&mono_16k, cur_media_pos);
-                            }
-                        }
+                        let _ = audio_client.Stop();
                     }
+                }));
 
-                    let _ = audio_client.Stop();
+                if iter_res.is_err() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            }
+            #[allow(unreachable_code)]
+            if _com_ok {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
                 }
             }
         })

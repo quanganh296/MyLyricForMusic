@@ -1,5 +1,13 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.4
+- **Sửa triệt để lỗi ứng dụng tự tắt đột ngột sau ~10 phút nghe nhạc:**
+  - Sửa lỗi vòng đời Windows COM (`ComGuard`) trước đó gọi `CoUninitialize()` kể cả khi `CoInitializeEx` trả `RPC_E_CHANGED_MODE` (gây hủy apartment COM của Tauri/WebView2 sau nhiều chu kỳ quét âm thanh 6.6 giây), đồng thời cách ly hoàn toàn quét thiết bị âm thanh & pin Bluetooth sang `spawn_blocking`.
+  - Bỏ `panic = "abort"`, thay toàn bộ `partial_cmp().unwrap()` bằng `f64::total_cmp` chống sập khi driver âm thanh trả giá trị `NaN`, dùng `read_unaligned` kiểm tra biên an toàn trong luồng WASAPI Loopback, hủy đăng ký đầy đủ event token WinRT GSMTC khi đổi phiên trình duyệt, bọc tự phục hồi `catch_unwind` trên các luồng nền và tự ghi chẩn đoán vào `crash.log` nếu có ngoại lệ bất thường.
+- **Sửa lỗi cửa sổ tự biến mất khi giữ `Alt + Tab` hoặc chuyển tab trên Windows 10/11:**
+  - Bật thuộc tính `DWMWA_EXCLUDED_FROM_PEEK` ngăn Windows Aero Peek làm mờ/ẩn cửa sổ nổi khi giữ `Alt + Tab`.
+  - Không ẩn khi đang giữ phím `Alt`/`Win`, loại trừ toàn bộ cửa sổ hệ thống chuyển tab (`XamlExplorerHostIslandWindow`, `MultitaskingViewFrame`, `TaskSwitcherWnd`...), loại trừ cửa sổ phóng to thông thường (`WS_THICKFRAME`), chỉ tự ẩn khi có ứng dụng toàn màn hình thật trên cùng màn hình và xác nhận 2 nhịp liên tiếp.
+
 ## v1.0.3
 - **Sửa triệt để chế độ Karaoke (chạy sáng mượt từ trái qua phải theo nhịp hát):**
   - Khắc phục xung đột CSS `.has-subtitles` khiến chữ Karaoke bị phủ trắng toàn dòng khi bài hát có phụ đề dịch, đồng thời cập nhật ngay hiệu ứng Karaoke tức thì khi chuyển từ `Lyric` / `Video` sang `Karaoke` giữa bài.

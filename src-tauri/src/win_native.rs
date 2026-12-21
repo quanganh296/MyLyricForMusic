@@ -396,19 +396,26 @@ mod imp {
             unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR, u32) -> HRESULT,
     }
 
-    struct ComGuard;
+    /// Safely initializes COM MTA on the calling thread and ONLY calls `CoUninitialize()`
+    /// if THIS guard actually succeeded (`S_OK` or `S_FALSE`).
+    /// Never calls `CoUninitialize()` on `RPC_E_CHANGED_MODE` (prevents tearing down Tauri/WebView2 STA!).
+    struct ComGuard {
+        should_uninit: bool,
+    }
     impl ComGuard {
         fn new() -> Self {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self {
+                should_uninit: hr.is_ok(),
             }
-            Self
         }
     }
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            unsafe {
-                CoUninitialize();
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
@@ -698,52 +705,54 @@ mod imp {
         std::thread::Builder::new()
             .name("lyric-hotkeys".to_string())
             .spawn(move || {
-                let mods = HOT_KEY_MODIFIERS(
-                    MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0,
-                );
-                let mut registered = false;
-                loop {
-                    let want = enabled_flag.load(Ordering::Relaxed);
-                    if want && !registered {
-                        unsafe {
-                            let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 1, mods, VK_LEFT.0 as u32);
-                            let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 2, mods, VK_RIGHT.0 as u32);
-                            let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 3, mods, VK_DOWN.0 as u32);
-                            let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 4, mods, VK_G.0 as u32);
-                        }
-                        registered = true;
-                    } else if !want && registered {
-                        unsafe {
-                            for id in 1..=4 {
-                                let _ = UnregisterHotKey(HWND(std::ptr::null_mut()), id);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mods = HOT_KEY_MODIFIERS(
+                        MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0,
+                    );
+                    let mut registered = false;
+                    loop {
+                        let want = enabled_flag.load(Ordering::Relaxed);
+                        if want && !registered {
+                            unsafe {
+                                let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 1, mods, VK_LEFT.0 as u32);
+                                let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 2, mods, VK_RIGHT.0 as u32);
+                                let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 3, mods, VK_DOWN.0 as u32);
+                                let _ = RegisterHotKey(HWND(std::ptr::null_mut()), 4, mods, VK_G.0 as u32);
                             }
+                            registered = true;
+                        } else if !want && registered {
+                            unsafe {
+                                for id in 1..=4 {
+                                    let _ = UnregisterHotKey(HWND(std::ptr::null_mut()), id);
+                                }
+                            }
+                            registered = false;
                         }
-                        registered = false;
-                    }
 
-                    if registered {
-                        unsafe {
-                            let mut msg = MSG::default();
-                            while PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() {
-                                if msg.message == WM_HOTKEY {
-                                    let action = match msg.wParam.0 {
-                                        1 => Some(HotkeyAction::OffsetMinus50),
-                                        2 => Some(HotkeyAction::OffsetPlus50),
-                                        3 => Some(HotkeyAction::OffsetReset),
-                                        4 => Some(HotkeyAction::ToggleGhostMode),
-                                        _ => None,
-                                    };
-                                    if let Some(a) = action {
-                                        let _ = tx.send(a);
+                        if registered {
+                            unsafe {
+                                let mut msg = MSG::default();
+                                while PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() {
+                                    if msg.message == WM_HOTKEY {
+                                        let action = match msg.wParam.0 {
+                                            1 => Some(HotkeyAction::OffsetMinus50),
+                                            2 => Some(HotkeyAction::OffsetPlus50),
+                                            3 => Some(HotkeyAction::OffsetReset),
+                                            4 => Some(HotkeyAction::ToggleGhostMode),
+                                            _ => None,
+                                        };
+                                        if let Some(a) = action {
+                                            let _ = tx.send(a);
+                                        }
                                     }
                                 }
                             }
+                            std::thread::sleep(std::time::Duration::from_millis(35));
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(35));
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
-                }
+                }));
             })
             .ok();
     }

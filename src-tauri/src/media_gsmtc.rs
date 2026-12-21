@@ -247,7 +247,8 @@ mod win_gsmtc {
     use base64::Engine;
     use std::sync::{Arc, Mutex};
     use tokio::sync::Notify;
-    use windows::Foundation::TypedEventHandler;
+    use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
@@ -418,158 +419,201 @@ mod win_gsmtc {
         std::thread::Builder::new()
             .name("lyric-gsmtc".to_string())
             .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("gsmtc runtime");
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
 
-                rt.block_on(async move {
-                    let wake = Arc::new(Notify::new());
-                    let mgr = loop {
-                        match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                            .and_then(|op| op.get())
+                    rt.block_on(async move {
+                        let wake = Arc::new(Notify::new());
+                        let mgr = loop {
+                            match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                                .and_then(|op| op.get())
+                            {
+                                Ok(m) => break m,
+                                Err(_) => {
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                }
+                            }
+                        };
+
+                        // Subscribe to CurrentSessionChanged & SessionsChanged
                         {
-                            Ok(m) => break m,
-                            Err(_) => {
-                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            }
-                        }
-                    };
-
-                    // Subscribe to CurrentSessionChanged & SessionsChanged
-                    {
-                        let w1 = Arc::clone(&wake);
-                        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                            w1.notify_one();
-                            Ok(())
-                        }));
-                        let w2 = Arc::clone(&wake);
-                        let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                            w2.notify_one();
-                            Ok(())
-                        }));
-                    }
-
-                    let bound_app_id = Arc::new(Mutex::new(String::new()));
-                    let mut active_session: Option<GlobalSystemMediaTransportControlsSession> = None;
-                    let mut last_thumb_key = String::new();
-                    let mut cached_thumb: Option<String> = None;
-
-                    let bind_events = |sess: &GlobalSystemMediaTransportControlsSession,
-                                       wake_ref: &Arc<Notify>| {
-                        let w_tl = Arc::clone(wake_ref);
-                        let _ = sess.TimelinePropertiesChanged(&TypedEventHandler::new(
-                            move |_, _| {
-                                w_tl.notify_one();
+                            let w1 = Arc::clone(&wake);
+                            let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                                w1.notify_one();
                                 Ok(())
-                            },
-                        ));
-                        let w_pb = Arc::clone(wake_ref);
-                        let _ = sess.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                            w_pb.notify_one();
-                            Ok(())
-                        }));
-                        let w_md = Arc::clone(wake_ref);
-                        let _ = sess.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                            w_md.notify_one();
-                            Ok(())
-                        }));
-                    };
-
-                    loop {
-                        // Drain any pending media commands first
-                        while let Ok(cmd) = cmd_rx.try_recv() {
-                            if active_session.is_none() {
-                                active_session = pick_best_session(&mgr);
-                            }
-                            if let Some(sess) = active_session.as_ref() {
-                                match cmd {
-                                    MediaCommand::PlayPause => {
-                                        let _ = sess.TryTogglePlayPauseAsync();
-                                    }
-                                    MediaCommand::Next => {
-                                        let _ = sess.TrySkipNextAsync();
-                                    }
-                                    MediaCommand::Prev => {
-                                        let _ = sess.TrySkipPreviousAsync();
-                                    }
-                                    MediaCommand::SeekAbsolute(sec) => {
-                                        let ticks = (sec.max(0.0) * 10_000_000.0) as i64;
-                                        let _ = sess.TryChangePlaybackPositionAsync(ticks);
-                                    }
-                                    MediaCommand::SeekRelative(delta) => {
-                                        if let Ok(tl) = sess.GetTimelineProperties() {
-                                            let cur = tl
-                                                .Position()
-                                                .map(|t| t.Duration as f64 / 10_000_000.0)
-                                                .unwrap_or(0.0);
-                                            let target = (cur + delta).max(0.0);
-                                            let ticks = (target * 10_000_000.0) as i64;
-                                            let _ = sess.TryChangePlaybackPositionAsync(ticks);
-                                        }
-                                    }
-                                }
-                            }
+                            }));
+                            let w2 = Arc::clone(&wake);
+                            let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                                w2.notify_one();
+                                Ok(())
+                            }));
                         }
 
-                        // Refresh active session and subscribe if changed
-                        let picked = pick_best_session(&mgr);
-                        if let Some(sess) = picked {
-                            let new_id = sess
-                                .SourceAppUserModelId()
-                                .map(|s| s.to_string())
-                                .unwrap_or_default();
-                            let need_bind = {
-                                let mut guard = bound_app_id.lock().unwrap();
-                                if *guard != new_id || active_session.is_none() {
-                                    *guard = new_id;
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if need_bind {
-                                bind_events(&sess, &wake);
-                            }
-                            let snap = read_session_snapshot(
-                                &sess,
-                                &mut last_thumb_key,
-                                &mut cached_thumb,
-                            );
-                            let _ = snap_tx.send(snap);
-                            active_session = Some(sess);
-                        } else {
-                            active_session = None;
-                            let _ = snap_tx.send(MediaSessionSnapshot::default());
-                        }
+                        let bound_app_id = Arc::new(Mutex::new(String::new()));
+                        let mut active_session: Option<GlobalSystemMediaTransportControlsSession> = None;
+                        let mut active_tokens: Option<(
+                            Option<EventRegistrationToken>,
+                            Option<EventRegistrationToken>,
+                            Option<EventRegistrationToken>,
+                        )> = None;
+                        let mut last_thumb_key = String::new();
+                        let mut cached_thumb: Option<String> = None;
 
-                        // Event-driven wait with 1.5s gentle calibration poll (or instant command/event wake!)
-                        tokio::select! {
-                            _ = wake.notified() => {}
-                            Some(cmd) = cmd_rx.recv() => {
-                                if let Some(sess) = &active_session {
+                        let unbind_events = |sess: &GlobalSystemMediaTransportControlsSession,
+                                             tokens: Option<(
+                                                 Option<EventRegistrationToken>,
+                                                 Option<EventRegistrationToken>,
+                                                 Option<EventRegistrationToken>,
+                                             )>| {
+                            if let Some((t1, t2, t3)) = tokens {
+                                if let Some(tok) = t1 {
+                                    let _ = sess.RemoveTimelinePropertiesChanged(tok);
+                                }
+                                if let Some(tok) = t2 {
+                                    let _ = sess.RemovePlaybackInfoChanged(tok);
+                                }
+                                if let Some(tok) = t3 {
+                                    let _ = sess.RemoveMediaPropertiesChanged(tok);
+                                }
+                            }
+                        };
+
+                        let bind_events = |sess: &GlobalSystemMediaTransportControlsSession,
+                                           wake_ref: &Arc<Notify>| {
+                            let w_tl = Arc::clone(wake_ref);
+                            let t1 = sess
+                                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                                    w_tl.notify_one();
+                                    Ok(())
+                                }))
+                                .ok();
+                            let w_pb = Arc::clone(wake_ref);
+                            let t2 = sess
+                                .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                                    w_pb.notify_one();
+                                    Ok(())
+                                }))
+                                .ok();
+                            let w_md = Arc::clone(wake_ref);
+                            let t3 = sess
+                                .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                                    w_md.notify_one();
+                                    Ok(())
+                                }))
+                                .ok();
+                            (t1, t2, t3)
+                        };
+
+                        loop {
+                            while let Ok(cmd) = cmd_rx.try_recv() {
+                                if active_session.is_none() {
+                                    active_session = pick_best_session(&mgr);
+                                }
+                                if let Some(sess) = active_session.as_ref() {
                                     match cmd {
-                                        MediaCommand::PlayPause => { let _ = sess.TryTogglePlayPauseAsync(); }
-                                        MediaCommand::Next => { let _ = sess.TrySkipNextAsync(); }
-                                        MediaCommand::Prev => { let _ = sess.TrySkipPreviousAsync(); }
+                                        MediaCommand::PlayPause => {
+                                            let _ = sess.TryTogglePlayPauseAsync();
+                                        }
+                                        MediaCommand::Next => {
+                                            let _ = sess.TrySkipNextAsync();
+                                        }
+                                        MediaCommand::Prev => {
+                                            let _ = sess.TrySkipPreviousAsync();
+                                        }
                                         MediaCommand::SeekAbsolute(sec) => {
                                             let ticks = (sec.max(0.0) * 10_000_000.0) as i64;
                                             let _ = sess.TryChangePlaybackPositionAsync(ticks);
                                         }
                                         MediaCommand::SeekRelative(delta) => {
                                             if let Ok(tl) = sess.GetTimelineProperties() {
-                                                let cur = tl.Position().map(|t| t.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
-                                                let ticks = ((cur + delta).max(0.0) * 10_000_000.0) as i64;
+                                                let cur = tl
+                                                    .Position()
+                                                    .map(|t| t.Duration as f64 / 10_000_000.0)
+                                                    .unwrap_or(0.0);
+                                                let target = (cur + delta).max(0.0);
+                                                let ticks = (target * 10_000_000.0) as i64;
                                                 let _ = sess.TryChangePlaybackPositionAsync(ticks);
                                             }
                                         }
                                     }
                                 }
                             }
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+
+                            let picked = pick_best_session(&mgr);
+                            if let Some(sess) = picked {
+                                let new_id = sess
+                                    .SourceAppUserModelId()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default();
+                                let need_bind = {
+                                    let mut guard = bound_app_id
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if *guard != new_id || active_session.is_none() {
+                                        *guard = new_id;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if need_bind {
+                                    if let Some(old_sess) = active_session.as_ref() {
+                                        unbind_events(old_sess, active_tokens.take());
+                                    }
+                                    active_tokens = Some(bind_events(&sess, &wake));
+                                }
+                                let snap = read_session_snapshot(
+                                    &sess,
+                                    &mut last_thumb_key,
+                                    &mut cached_thumb,
+                                );
+                                let _ = snap_tx.send(snap);
+                                active_session = Some(sess);
+                            } else {
+                                if let Some(old_sess) = active_session.take() {
+                                    unbind_events(&old_sess, active_tokens.take());
+                                }
+                                let _ = snap_tx.send(MediaSessionSnapshot::default());
+                            }
+
+                            tokio::select! {
+                                _ = wake.notified() => {}
+                                Some(cmd) = cmd_rx.recv() => {
+                                    if let Some(sess) = &active_session {
+                                        match cmd {
+                                            MediaCommand::PlayPause => { let _ = sess.TryTogglePlayPauseAsync(); }
+                                            MediaCommand::Next => { let _ = sess.TrySkipNextAsync(); }
+                                            MediaCommand::Prev => { let _ = sess.TrySkipPreviousAsync(); }
+                                            MediaCommand::SeekAbsolute(sec) => {
+                                                let ticks = (sec.max(0.0) * 10_000_000.0) as i64;
+                                                let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                            }
+                                            MediaCommand::SeekRelative(delta) => {
+                                                if let Ok(tl) = sess.GetTimelineProperties() {
+                                                    let cur = tl.Position().map(|t| t.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
+                                                    let ticks = ((cur + delta).max(0.0) * 10_000_000.0) as i64;
+                                                    let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+                            }
                         }
+                    });
+                }));
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
                     }
-                });
+                }
             })
             .ok();
     }

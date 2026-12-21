@@ -1638,6 +1638,20 @@ fn main() {
     let base_dir = resolve_base_dir();
     cleanup_old_binaries(&base_dir);
 
+    // Log any unexpected panic cleanly to crash.log instead of silently terminating
+    {
+        let log_path = base_dir.join("crash.log");
+        std::panic::set_hook(Box::new(move |info| {
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let msg = format!("[{ts}] PANIC: {info}\n");
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+        }));
+    }
+
     let cfg = load_config(&base_dir);
     let playlists = load_playlists(&base_dir);
     let cache = LyricsCache::new(base_dir.join("cache"));
@@ -2245,12 +2259,18 @@ fn main() {
                             }
                         }
 
-                        // Refresh active audio output device & Bluetooth battery every ~6.6s
+                        // Refresh active audio output device & Bluetooth battery every ~6.6s on a dedicated blocking thread
+                        // (keeps Windows COM & SetupAPI completely isolated from Tokio async workers and Tauri STA!)
                         if ticks % 3 == 0 && st.window_visible.load(Ordering::Relaxed) {
-                            let audio = win_native::get_audio_state();
-                            *st.current_device_id.lock().unwrap() = audio.default_device_id.clone();
-                            let batteries = win_native::query_bluetooth_batteries();
-                            let _ = app_h.emit("audio-battery-updated", (&audio, &batteries));
+                            if let Ok((audio, batteries)) = tokio::task::spawn_blocking(|| {
+                                (win_native::get_audio_state(), win_native::query_bluetooth_batteries())
+                            })
+                            .await
+                            {
+                                *st.current_device_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    audio.default_device_id.clone();
+                                let _ = app_h.emit("audio-battery-updated", (&audio, &batteries));
+                            }
                         }
                     }
                 });

@@ -23,6 +23,14 @@ pub struct UpdateCheckOutcome {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgressPayload {
+    pub percent: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub stage: String, // "downloading" | "verifying" | "installing" | "done"
+}
+
 /// Parses version tags such as `v1.0.0-Rust`, `v1.0.1`, `1.2.3`.
 /// Returns `(major, minor, patch, is_rust_tagged)`.
 pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32, bool)> {
@@ -240,39 +248,93 @@ pub fn extract_expected_sha256(sums_text: &str, exe_name: &str) -> Option<String
     None
 }
 
-/// Downloads the release binary, verifies SHA-256 (when `SHA256SUMS.txt` is published),
-/// and performs safe Windows rename-swap. Returns the staged/applied executable path.
-pub async fn download_and_stage_update(
+/// Downloads the release binary with streaming byte-level progress reporting,
+/// verifies SHA-256 (when `SHA256SUMS.txt` is published), and performs safe Windows rename-swap.
+/// Returns the staged/applied executable path.
+pub async fn download_and_stage_update<F>(
     client: &reqwest::Client,
     base_dir: &Path,
     release: &ReleaseInfo,
     apply_immediately: bool,
-) -> Result<PathBuf, String> {
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(UpdateProgressPayload),
+{
     let stage_dir = base_dir.join("update_stage");
     fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
     let staged_exe = stage_dir.join(&release.exe_name);
 
-    let bytes = client
+    on_progress(UpdateProgressPayload {
+        percent: 2.0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        stage: "downloading".to_string(),
+    });
+
+    let mut resp = client
         .get(&release.exe_url)
         .header("User-Agent", format!("LyricOverlay/{APP_VERSION}"))
+        .timeout(std::time::Duration::from_secs(180))
         .send()
         .await
         .map_err(|e| format!("Download failed: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("Download HTTP error: {e}"))?
-        .bytes()
+        .map_err(|e| format!("Download HTTP error: {e}"))?;
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let mut bytes: Vec<u8> = if total_bytes > 0 && total_bytes < 120_000_000 {
+        Vec::with_capacity(total_bytes as usize)
+    } else {
+        Vec::with_capacity(14_000_000)
+    };
+
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    let mut last_pct: f64 = 2.0;
+
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Read stream failed: {e}"))?;
+        .map_err(|e| format!("Read stream failed: {e}"))?
+    {
+        bytes.extend_from_slice(&chunk);
+        downloaded = bytes.len() as u64;
+        let pct = if total_bytes > 0 {
+            2.0 + ((downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0) * 88.0)
+        } else {
+            let est = 1.0 - (-(downloaded as f64) / 7_500_000.0).exp();
+            2.0 + est * 84.0
+        };
+        if last_emit.elapsed().as_millis() >= 60 || (pct - last_pct) >= 1.5 {
+            last_emit = std::time::Instant::now();
+            last_pct = pct;
+            on_progress(UpdateProgressPayload {
+                percent: (pct * 10.0).round() / 10.0,
+                downloaded_bytes: downloaded,
+                total_bytes,
+                stage: "downloading".to_string(),
+            });
+        }
+    }
 
     if bytes.len() < 512_000 {
         return Err("Downloaded binary is unexpectedly small; aborting update.".to_string());
     }
+
+    on_progress(UpdateProgressPayload {
+        percent: 93.0,
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.max(downloaded),
+        stage: "verifying".to_string(),
+    });
 
     // Verify SHA-256 if SHA256SUMS.txt is attached
     if let Some(sha_url) = &release.sha_url {
         let sums = client
             .get(sha_url)
             .header("User-Agent", format!("LyricOverlay/{APP_VERSION}"))
+            .timeout(std::time::Duration::from_secs(20))
             .send()
             .await
             .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?
@@ -292,11 +354,25 @@ pub async fn download_and_stage_update(
         }
     }
 
+    on_progress(UpdateProgressPayload {
+        percent: 97.0,
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.max(downloaded),
+        stage: "installing".to_string(),
+    });
+
     fs::write(&staged_exe, &bytes).map_err(|e| format!("Write staged exe failed: {e}"))?;
 
     if apply_immediately {
         apply_staged_update(&staged_exe)?;
     }
+
+    on_progress(UpdateProgressPayload {
+        percent: 100.0,
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.max(downloaded),
+        stage: "done".to_string(),
+    });
 
     Ok(staged_exe)
 }

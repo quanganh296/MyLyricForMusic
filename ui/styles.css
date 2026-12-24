@@ -480,24 +480,24 @@ button {
   opacity: 0;
 }
 
-/* True Left-to-Right Per-Token 60 FPS Karaoke Sweep (immune to .has-subtitles override!) */
+/* True Left-to-Right Pure-White Karaoke Sweep (immune to .has-subtitles override!) */
 .lyric-stage .lyric-item.slot-active .line-main .k-tok {
   display: inline-block;
   white-space: pre;
   background-image: linear-gradient(
     90deg,
-    var(--color-accent) 0%,
-    #ffffff calc(var(--w-pct, 0%) - 1%),
-    var(--color-accent) var(--w-pct, 0%),
-    rgba(226, 232, 240, 0.34) calc(var(--w-pct, 0%) + 1%),
-    rgba(226, 232, 240, 0.34) 100%
+    #ffffff 0%,
+    #ffffff calc(var(--w-pct, 0%) - 2%),
+    rgba(255, 255, 255, 0.90) var(--w-pct, 0%),
+    rgba(226, 232, 240, 0.30) calc(var(--w-pct, 0%) + 3%),
+    rgba(226, 232, 240, 0.30) 100%
   );
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent !important;
   -webkit-text-fill-color: transparent !important;
   text-shadow: none !important;
-  filter: drop-shadow(0 1px 8px rgba(0, 0, 0, 0.78));
+  filter: drop-shadow(0 0 8px rgba(255, 255, 255, 0.16)) drop-shadow(0 2px 8px rgba(0, 0, 0, 0.82));
 }
 
 .mandatory-backdrop {
@@ -1296,6 +1296,64 @@ button {
   color: rgba(203, 213, 225, 0.65);
   margin-top: 4px;
   white-space: pre-line;
+}
+
+/* Light-blue smooth left-to-right update loading progress bar */
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(125, 211, 252, 0.06);
+  border: 1px solid rgba(125, 211, 252, 0.22);
+}
+
+.update-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #bae6fd;
+}
+
+.update-progress-pct {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: #7dd3fc;
+}
+
+.update-progress-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(125, 211, 252, 0.14);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  position: relative;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #7dd3fc 0%, #93c5fd 58%, #bae6fd 100%);
+  box-shadow: 0 0 10px rgba(125, 211, 252, 0.5);
+  transition: width 220ms ease-out;
+}
+
+.update-progress-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.38) 50%, transparent 100%);
+  animation: update-bar-sheen 1.5s linear infinite;
+}
+
+@keyframes update-bar-sheen {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
 input[type="range"] {

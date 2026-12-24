@@ -161,6 +161,7 @@ pub struct AppState {
     pub pending_update_path: Arc<Mutex<Option<PathBuf>>>,
     pub mandatory_update: Arc<Mutex<Option<ReleaseInfo>>>,
     pub update_required: Arc<AtomicBool>,
+    pub sync_dirty: Arc<AtomicBool>,
     pub media_cmd_tx: mpsc::UnboundedSender<MediaCommand>,
 }
 
@@ -1167,8 +1168,18 @@ async fn select_lyric_candidate(
             .cloned()
             .ok_or_else(|| "Invalid candidate index".to_string())?;
         let tr = state.current_track.lock().unwrap().clone();
+        let eff_dur = tr
+            .as_ref()
+            .map(|t| t.duration)
+            .filter(|d| *d > 1.0)
+            .unwrap_or(cur.track_duration);
+        let parsed_arts = if cand.artist.trim().is_empty() {
+            cur.parsed_artists
+        } else {
+            vec![cand.artist.clone()]
+        };
         let res = LyricsResult {
-            title: cand.title,
+            title: cand.title.clone(),
             artist: cand.artist,
             source: cand.source,
             synced: cand.synced,
@@ -1177,7 +1188,7 @@ async fn select_lyric_candidate(
             pinned: true,
             confidence: cand.confidence.max(0.95),
             source_duration: cand.source_duration,
-            track_duration: cur.track_duration,
+            track_duration: eff_dur,
             sync_offset: 0.0,
             version_kind: cur.version_kind,
             explicit_tempo_scale: cur.explicit_tempo_scale,
@@ -1185,8 +1196,8 @@ async fn select_lyric_candidate(
             identified_by_opening_lyrics: false,
             identified_by_fingerprint: false,
             caption_anchors: Vec::new(),
-            parsed_title: cur.parsed_title,
-            parsed_artists: cur.parsed_artists,
+            parsed_title: cand.title,
+            parsed_artists: parsed_arts,
             video_id: cur.video_id,
             lines: cand.lines,
             raw_lrc: cand.raw_lrc,
@@ -1195,19 +1206,22 @@ async fn select_lyric_candidate(
         (res, tr)
     };
 
-    if let Some(tr) = tr_info {
-        if let Ok(val) = serde_json::to_value(&chosen) {
-            state.cache.set_stable(
-                &val,
-                &tr.video_id,
-                &chosen.parsed_title,
-                &tr.artist,
-                tr.duration,
-                true,
-            );
+    chosen.pinned = true;
+    if let Some(ref tr) = tr_info {
+        let mut cache_copy = chosen.clone();
+        cache_copy.candidates.clear();
+        if let Ok(val) = serde_json::to_value(&cache_copy) {
+            let p = parse_track_metadata(&tr.raw_title, &tr.artist, None);
+            state.cache.set_stable(&val, &tr.video_id, &p.title, &p.artist_display(), tr.duration, true);
+            if let Some(alt) = p.swapped_hypothesis() {
+                state.cache.set_stable(&val, &tr.video_id, &alt.title, &alt.artist_display(), tr.duration, true);
+            }
+            if let Some(nat) = lyrics::extract_native_intl_hypothesis(&tr.raw_title, &p) {
+                state.cache.set_stable(&val, &tr.video_id, &nat.title, &nat.artist_display(), tr.duration, true);
+            }
+            state.cache.set_stable(&val, &tr.video_id, &chosen.title, &chosen.artist, tr.duration, true);
         }
     }
-    chosen.pinned = true;
 
     {
         let mut eng = state.remix_engine.lock().unwrap();
@@ -1222,8 +1236,10 @@ async fn select_lyric_candidate(
         );
     }
 
+    let gen_id = state.generation_id.fetch_add(1, Ordering::SeqCst) + 1;
     *state.current_lyrics.lock().unwrap() = Some(chosen.clone());
     *state.current_translation.lock().unwrap() = None;
+    state.sync_dirty.store(true, Ordering::Release);
     let _ = app.emit("lyrics-updated", &chosen);
 
     // Trigger fresh contextual translation for the newly pinned candidate
@@ -1240,7 +1256,6 @@ async fn select_lyric_candidate(
         )
     };
     if (en_trans || en_rom) && !chosen.lines.is_empty() {
-        let gen_id = state.generation_id.load(Ordering::SeqCst);
         let st = Arc::clone(&state);
         let app_t = app.clone();
         let lyr_c = chosen.clone();
@@ -1268,6 +1283,155 @@ async fn select_lyric_candidate(
     }
 
     Ok(chosen)
+}
+
+#[tauri::command]
+async fn refresh_lyric_candidates(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<LyricCandidate>, String> {
+    let tr = state
+        .current_track
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "No active track".to_string())?;
+    let fresh = state
+        .provider
+        .fetch_lyrics_with_options(&tr.raw_title, &tr.artist, tr.duration, &tr.video_id, None, true)
+        .await;
+    let cands = fresh.map(|r| r.candidates).unwrap_or_default();
+    if !cands.is_empty() {
+        let mut lg = state.current_lyrics.lock().unwrap();
+        if let Some(ref mut cur) = *lg {
+            cur.candidates = cands.clone();
+        } else {
+            let p = parse_track_metadata(&tr.raw_title, &tr.artist, None);
+            *lg = Some(LyricsResult {
+                title: p.title.clone(),
+                artist: p.artist_display(),
+                source: "Uncertain".to_string(),
+                synced: false,
+                has_real_timestamps: false,
+                uncertain: true,
+                pinned: false,
+                confidence: 0.0,
+                source_duration: 0.0,
+                track_duration: tr.duration,
+                sync_offset: 0.0,
+                version_kind: p.version_kind,
+                explicit_tempo_scale: p.explicit_tempo_scale,
+                remix_matched_original: false,
+                identified_by_opening_lyrics: false,
+                identified_by_fingerprint: false,
+                caption_anchors: Vec::new(),
+                parsed_title: p.title,
+                parsed_artists: p.artists,
+                video_id: tr.video_id,
+                lines: Vec::new(),
+                raw_lrc: String::new(),
+                candidates: cands.clone(),
+            });
+        }
+    }
+    Ok(cands)
+}
+
+#[tauri::command]
+async fn unpin_and_refetch_lyrics(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<LyricsResult>, String> {
+    let tr = state
+        .current_track
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "No active track".to_string())?;
+    let p = parse_track_metadata(&tr.raw_title, &tr.artist, None);
+    state.cache.delete_stable(&tr.video_id, &p.title, &p.artist_display(), tr.duration, &tr.raw_title, &tr.artist);
+    if let Some(alt) = p.swapped_hypothesis() {
+        state.cache.delete_stable(&tr.video_id, &alt.title, &alt.artist_display(), tr.duration, "", "");
+    }
+    if let Some(nat) = lyrics::extract_native_intl_hypothesis(&tr.raw_title, &p) {
+        state.cache.delete_stable(&tr.video_id, &nat.title, &nat.artist_display(), tr.duration, "", "");
+    }
+    if let Some(cur) = state.current_lyrics.lock().unwrap().clone() {
+        state.cache.delete_stable(&tr.video_id, &cur.title, &cur.artist, tr.duration, "", "");
+        state.cache.delete_stable(&tr.video_id, &cur.parsed_title, &cur.parsed_artists.join(", "), tr.duration, "", "");
+    }
+
+    let gen_id = state.generation_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let fresh = state
+        .provider
+        .fetch_lyrics_with_options(&tr.raw_title, &tr.artist, tr.duration, &tr.video_id, None, true)
+        .await;
+    if state.generation_id.load(Ordering::SeqCst) != gen_id {
+        return Ok(None);
+    }
+
+    if let Some(ref res) = fresh {
+        {
+            let mut eng = state.remix_engine.lock().unwrap();
+            eng.configure_track(
+                &res.version_kind,
+                res.explicit_tempo_scale,
+                None,
+                tr.duration,
+                res.source_duration,
+                res.sync_offset,
+                &res.lines,
+            );
+        }
+        *state.current_lyrics.lock().unwrap() = Some(res.clone());
+        *state.current_translation.lock().unwrap() = None;
+        state.sync_dirty.store(true, Ordering::Release);
+        let _ = app.emit("lyrics-updated", res);
+
+        let (en_t, en_r, use_llm, lang, proxy_url, groq_key, groq_model) = {
+            let cfg = state.config.lock().unwrap();
+            (
+                cfg.enable_translation,
+                cfg.enable_romanization,
+                cfg.enable_llm_translation,
+                cfg.translate_lang.clone(),
+                cfg.proxy_url.clone(),
+                cfg.groq_api_key.clone(),
+                cfg.groq_model.clone(),
+            )
+        };
+        if (en_t || en_r) && !res.lines.is_empty() && !res.uncertain {
+            let app_t = app.clone();
+            let st = Arc::clone(&state);
+            let lyr_c = res.clone();
+            tokio::spawn(async move {
+                if let Some(bundle) = translate_lyrics_contextual(
+                    &st.http,
+                    &st.cache,
+                    &lyr_c.lines,
+                    &lyr_c.title,
+                    &lyr_c.artist,
+                    &lang,
+                    &proxy_url,
+                    &groq_key,
+                    &groq_model,
+                    use_llm,
+                )
+                .await
+                {
+                    if st.generation_id.load(Ordering::SeqCst) == gen_id {
+                        *st.current_translation.lock().unwrap() = Some(bundle.clone());
+                        let _ = app_t.emit("translation-updated", &bundle);
+                    }
+                }
+            });
+        }
+    } else {
+        *state.current_lyrics.lock().unwrap() = None;
+        *state.current_translation.lock().unwrap() = None;
+        state.sync_dirty.store(true, Ordering::Release);
+        let _ = app.emit("lyrics-updated", Option::<LyricsResult>::None);
+    }
+    Ok(fresh)
 }
 
 #[tauri::command]
@@ -1348,9 +1512,24 @@ async fn apply_manual_lyrics(
 
     if let Ok(val) = serde_json::to_value(&res) {
         state.cache.set_stable(&val, &vid, &res.title, &res.artist, dur, true);
+        if let Some(ref cur) = tr {
+            let p = parse_track_metadata(&cur.raw_title, &cur.artist, None);
+            state.cache.set_stable(&val, &vid, &p.title, &p.artist_display(), dur, true);
+        }
     }
+    state.remix_engine.lock().unwrap().configure_track(
+        "original",
+        None,
+        None,
+        dur,
+        dur,
+        0.0,
+        &res.lines,
+    );
+    let _ = state.generation_id.fetch_add(1, Ordering::SeqCst);
     *state.current_lyrics.lock().unwrap() = Some(res.clone());
     *state.current_translation.lock().unwrap() = None;
+    state.sync_dirty.store(true, Ordering::Release);
     let _ = app.emit("lyrics-updated", &res);
     Ok(res)
 }
@@ -1362,8 +1541,23 @@ async fn apply_candidate_direct(
     candidate: LyricCandidate,
 ) -> Result<LyricsResult, String> {
     let tr = state.current_track.lock().unwrap().clone();
-    let dur = tr.as_ref().map(|t| t.duration).unwrap_or(candidate.source_duration);
+    let dur = tr
+        .as_ref()
+        .map(|t| t.duration)
+        .filter(|d| *d > 1.0)
+        .unwrap_or(candidate.source_duration);
     let vid = tr.as_ref().map(|t| t.video_id.clone()).unwrap_or_default();
+    let mut kept_cands = state
+        .current_lyrics
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|l| l.candidates.clone())
+        .unwrap_or_default();
+    kept_cands.retain(|c| !(c.title == candidate.title && c.artist == candidate.artist && c.source == candidate.source));
+    kept_cands.insert(0, candidate.clone());
+    kept_cands.truncate(8);
+
     let res = LyricsResult {
         title: candidate.title.clone(),
         artist: candidate.artist.clone(),
@@ -1387,14 +1581,70 @@ async fn apply_candidate_direct(
         video_id: vid.clone(),
         lines: candidate.lines.clone(),
         raw_lrc: candidate.raw_lrc.clone(),
-        candidates: vec![candidate],
+        candidates: kept_cands,
     };
-    if let Ok(val) = serde_json::to_value(&res) {
+    let mut cache_copy = res.clone();
+    cache_copy.candidates.clear();
+    if let Ok(val) = serde_json::to_value(&cache_copy) {
         state.cache.set_stable(&val, &vid, &res.title, &res.artist, dur, true);
+        if let Some(ref cur) = tr {
+            let p = parse_track_metadata(&cur.raw_title, &cur.artist, None);
+            state.cache.set_stable(&val, &vid, &p.title, &p.artist_display(), dur, true);
+        }
     }
+    state.remix_engine.lock().unwrap().configure_track(
+        "original",
+        None,
+        None,
+        dur,
+        res.source_duration,
+        0.0,
+        &res.lines,
+    );
+    let gen_id = state.generation_id.fetch_add(1, Ordering::SeqCst) + 1;
     *state.current_lyrics.lock().unwrap() = Some(res.clone());
     *state.current_translation.lock().unwrap() = None;
+    state.sync_dirty.store(true, Ordering::Release);
     let _ = app.emit("lyrics-updated", &res);
+
+    let (en_t, en_r, use_llm, lang, proxy_url, groq_key, groq_model) = {
+        let cfg = state.config.lock().unwrap();
+        (
+            cfg.enable_translation,
+            cfg.enable_romanization,
+            cfg.enable_llm_translation,
+            cfg.translate_lang.clone(),
+            cfg.proxy_url.clone(),
+            cfg.groq_api_key.clone(),
+            cfg.groq_model.clone(),
+        )
+    };
+    if (en_t || en_r) && !res.lines.is_empty() {
+        let app_t = app.clone();
+        let st = Arc::clone(&state);
+        let lyr_c = res.clone();
+        tokio::spawn(async move {
+            if let Some(bundle) = translate_lyrics_contextual(
+                &st.http,
+                &st.cache,
+                &lyr_c.lines,
+                &lyr_c.title,
+                &lyr_c.artist,
+                &lang,
+                &proxy_url,
+                &groq_key,
+                &groq_model,
+                use_llm,
+            )
+            .await
+            {
+                if st.generation_id.load(Ordering::SeqCst) == gen_id {
+                    *st.current_translation.lock().unwrap() = Some(bundle.clone());
+                    let _ = app_t.emit("translation-updated", &bundle);
+                }
+            }
+        });
+    }
     Ok(res)
 }
 
@@ -1616,9 +1866,20 @@ async fn install_update(
     release: ReleaseInfo,
     restart_now: bool,
 ) -> Result<String, String> {
-    let staged = download_and_stage_update(&state.http, &state.base_dir, &release, restart_now).await?;
+    let app_p = app.clone();
+    let staged = download_and_stage_update(
+        &state.http,
+        &state.base_dir,
+        &release,
+        restart_now,
+        move |prog| {
+            let _ = app_p.emit("update-progress", &prog);
+        },
+    )
+    .await?;
     if restart_now {
-        // Launch the newly swapped LyricOverlay.exe detached & exit gracefully
+        // Let the UI briefly display 100% completion smoothly before swapping & restarting
+        tokio::time::sleep(std::time::Duration::from_millis(280)).await;
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).spawn();
         }
@@ -1696,6 +1957,7 @@ fn main() {
         pending_update_path: Arc::new(Mutex::new(None)),
         mandatory_update: Arc::new(Mutex::new(None)),
         update_required: Arc::new(AtomicBool::new(false)),
+        sync_dirty: Arc::new(AtomicBool::new(false)),
         media_cmd_tx,
     });
 
@@ -1734,6 +1996,8 @@ fn main() {
             set_debug_hud,
             report_internal_player,
             select_lyric_candidate,
+            refresh_lyric_candidates,
+            unpin_and_refetch_lyrics,
             search_lyrics_online,
             apply_manual_lyrics,
             apply_candidate_direct,
@@ -1873,12 +2137,15 @@ fn main() {
                 })
                 .build(app)?;
 
-            // 1) GSMTC Snapshot Consumer + 380ms Track-Change Debouncer + Generation ID
+            // 1) GSMTC Snapshot Consumer + 380ms Track-Change Debouncer + Settled-Duration Retry + Generation ID
             {
                 let st = Arc::clone(&state_for_setup);
                 let app_h = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut last_raw_key = String::new();
+                    let last_fetched_dur: Arc<Mutex<(String, f64)>> =
+                        Arc::new(Mutex::new((String::new(), 0.0)));
+                    let mut retried_dur_for_key = false;
                     let mut debounce_task: Option<tauri::async_runtime::JoinHandle<()>> = None;
 
                     while let Some(snap) = media_snap_rx.recv().await {
@@ -1919,7 +2186,8 @@ fn main() {
                             snap.artist.trim().to_lowercase()
                         );
                         if raw_key != last_raw_key {
-                            last_raw_key = raw_key;
+                            last_raw_key = raw_key.clone();
+                            retried_dur_for_key = false;
                             if let Some(prev) = debounce_task.take() {
                                 prev.abort();
                             }
@@ -1929,6 +2197,8 @@ fn main() {
                             let st_d = Arc::clone(&st);
                             let app_d = app_h.clone();
                             let snap_d = snap.clone();
+                            let dur_tracker = Arc::clone(&last_fetched_dur);
+                            let rk_d = raw_key.clone();
 
                             debounce_task = Some(tauri::async_runtime::spawn(async move {
                                 // 380ms debounce waiting for YouTube title + duration to settle
@@ -1936,12 +2206,24 @@ fn main() {
                                 if st_d.generation_id.load(Ordering::SeqCst) != gen_id {
                                     return;
                                 }
+                                // Chrome YouTube occasionally needs ~300-450ms more before EndTime populates (>1s)
+                                for _ in 0..3 {
+                                    let d_now = st_d.media_snap.lock().unwrap().duration;
+                                    if d_now > 1.0 {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                    if st_d.generation_id.load(Ordering::SeqCst) != gen_id {
+                                        return;
+                                    }
+                                }
                                 let latest_snap = st_d.media_snap.lock().unwrap().clone();
                                 let eff_dur = if latest_snap.duration > 1.0 {
                                     latest_snap.duration
                                 } else {
                                     snap_d.duration
                                 };
+                                *dur_tracker.lock().unwrap() = (rk_d, eff_dur);
 
                                 st_d.pcm_ring.lock().unwrap().clear();
                                 st_d.dsp.lock().unwrap().reset();
@@ -1986,6 +2268,44 @@ fn main() {
                                 )
                                 .await;
                             }));
+                        } else if !retried_dur_for_key && snap.duration > 30.0 {
+                            // If Chrome initially emitted 0.0s or stale previous-video duration and lyrics
+                            // missed / were uncertain, automatically retry once the real duration settles!
+                            let (tracked_k, fetched_d) = last_fetched_dur.lock().unwrap().clone();
+                            if tracked_k == raw_key && (snap.duration - fetched_d).abs() >= 12.0 {
+                                let needs_retry = {
+                                    let lg = st.current_lyrics.lock().unwrap();
+                                    lg.as_ref()
+                                        .map(|l| l.uncertain || l.lines.is_empty() || !l.has_real_timestamps)
+                                        .unwrap_or(true)
+                                };
+                                if needs_retry {
+                                    retried_dur_for_key = true;
+                                    *last_fetched_dur.lock().unwrap() = (raw_key.clone(), snap.duration);
+                                    if let Some(ref mut cur) = *st.current_track.lock().unwrap() {
+                                        cur.duration = snap.duration;
+                                    }
+                                    let gen_id = st.generation_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let st_r = Arc::clone(&st);
+                                    let app_r = app_h.clone();
+                                    let t_r = snap.title.clone();
+                                    let a_r = snap.artist.clone();
+                                    let d_r = snap.duration;
+                                    tokio::spawn(async move {
+                                        run_track_lyric_pipeline(
+                                            app_r,
+                                            st_r,
+                                            gen_id,
+                                            t_r,
+                                            a_r,
+                                            d_r,
+                                            String::new(),
+                                            None,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
                         }
                     }
                 });
@@ -2126,15 +2446,18 @@ fn main() {
                             continue;
                         }
 
-                        if !is_playing && last_emitted_paused {
+                        let dirty = st.sync_dirty.swap(false, Ordering::AcqRel);
+                        if !is_playing && last_emitted_paused && !dirty {
                             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                             continue;
                         }
                         last_emitted_paused = !is_playing;
 
+                        let lookahead_sec = (lookahead_ms as f64) / 1000.0;
                         let total_offset_sec = global_off_sec
                             + track_off_sec
-                            + (lookahead_ms as f64 + dev_off_ms as f64) / 1000.0;
+                            + lookahead_sec
+                            + (dev_off_ms as f64) / 1000.0;
                         let adjusted_media_pos = (raw_pos + total_offset_sec).max(0.0);
 
                         let dsp_snap: AudioDspSnapshot = st.dsp.lock().unwrap().snapshot();
@@ -2143,6 +2466,10 @@ fn main() {
                             &dsp_snap,
                             enable_beat_hold,
                         );
+                        // Separate line-entry lookahead from exact vocal sweep time:
+                        // Line glides into focus ~lookahead_ms early so your eyes catch it, while
+                        // the Karaoke left-to-right sweep begins right on the exact sung beat!
+                        let karaoke_lrc_time = (mapped.lrc_time - lookahead_sec * mapped.tempo_scale).max(0.0);
 
                         let (line_idx, line_start_sec, line_progress, line_span_sec, word_idx) = {
                             let lyr_guard = st.current_lyrics.lock().unwrap();
@@ -2157,12 +2484,12 @@ fn main() {
                                         .map(|n| n.time)
                                         .unwrap_or_else(|| (start_t + 4.5).max(duration));
                                     let span = (end_t - start_t).max(0.25);
-                                    let prog = ((mapped.lrc_time - start_t) / span).clamp(0.0, 1.0);
+                                    let prog = ((karaoke_lrc_time - start_t) / span).clamp(0.0, 1.0);
                                     let widx = lyr.lines[ui]
                                         .words
                                         .as_ref()
                                         .map(|ws| {
-                                            let wi = ws.partition_point(|w| w.time <= mapped.lrc_time);
+                                            let wi = ws.partition_point(|w| w.time <= karaoke_lrc_time);
                                             if wi == 0 { -1 } else { (wi - 1) as i32 }
                                         })
                                         .unwrap_or(-1);
@@ -2188,7 +2515,7 @@ fn main() {
 
                         let tick = SyncTickPayload {
                             position: raw_pos,
-                            lrc_time: mapped.lrc_time,
+                            lrc_time: karaoke_lrc_time,
                             duration,
                             is_playing,
                             playback_rate,
@@ -2363,9 +2690,12 @@ mod tests {
         clock.sync_from_gsmtc(10.0, 10_000, 10_000, 1.0, true, 200.0, t0);
         assert!((clock.current_position(t0) - 10.0).abs() < 0.01);
 
-        // Small drift (+80ms): should slew smoothly (not snap immediately)
+        // Small drift (+80ms): should slew smoothly without snapping immediately,
+        // and settle at exact target after 1.5s with ZERO overshoot!
         clock.sync_from_gsmtc(10.08, 10_000, 10_000, 1.0, true, 200.0, t0);
         assert!((clock.current_position(t0) - 10.0).abs() < 0.02);
+        let t15 = t0 + std::time::Duration::from_millis(1500);
+        assert!((clock.current_position(t15) - 11.58).abs() < 0.005, "bounded slew must have ZERO overshoot");
 
         // Large seek (+25s): should snap immediately
         clock.sync_from_gsmtc(35.0, 10_000, 10_000, 1.0, true, 200.0, t0);
@@ -2436,8 +2766,9 @@ mod tests {
         eng.configure_track("remix", Some(1.15), None, 180.0, 207.0, 0.0, &lines);
         assert!((eng.tempo_scale() - 1.15).abs() < 0.01);
 
-        // Switching to original song MUST reset tempo_scale back to 1.00x!
-        eng.configure_track("original", None, None, 210.0, 210.0, 0.0, &lines);
+        // Switching to original song MUST reset tempo_scale back to 1.00x (even when YouTube MV
+        // has 25s extra outro vs studio LRC duration — never falsely slow down!)
+        eng.configure_track("original", None, None, 235.0, 210.0, 0.0, &lines);
         assert!((eng.tempo_scale() - 1.0).abs() < 1e-6);
 
         // Simulate beat-only instrumental break right at t=28.1s (rap hasn't started yet)

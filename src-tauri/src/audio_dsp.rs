@@ -439,22 +439,9 @@ impl RemixSyncEngine {
         }
 
         if self.version_kind == "original" {
-            // Do NOT misclassify cut-intro / shortened album edits (long LRC intro >= 22s or explicit intro shift)
-            // as speed-ups! Keep true 1.00x song speed and let offset / Whisper vocal anchors align the start!
-            let is_cut_intro_edit = intro_offset.abs() >= 4.0
-                || lines.first().map(|l| l.time >= 22.0).unwrap_or(false);
-            if !is_cut_intro_edit && track_duration > 45.0 && lrc_duration > 45.0 {
-                let ratio = lrc_duration / track_duration;
-                if (1.10..=1.34).contains(&ratio) {
-                    self.version_kind = "speed_up".to_string();
-                    self.tempo_scale = ratio;
-                    return;
-                } else if (0.76..=0.90).contains(&ratio) {
-                    self.version_kind = "slowed".to_string();
-                    self.tempo_scale = ratio;
-                    return;
-                }
-            }
+            // ALWAYS lock true 1.00x song speed on original tracks!
+            // Never guess speed_up/slowed from raw YouTube MV duration ratios (e.g. 235s MV with
+            // intro/outro vs 210s studio LRC is still 1.00x singing speed!).
             self.tempo_scale = 1.0;
             return;
         }
@@ -535,9 +522,16 @@ impl RemixSyncEngine {
         if !slopes.is_empty() {
             slopes.sort_by(f64::total_cmp);
             let med_slope = slopes[slopes.len() / 2].clamp(0.75, 1.38);
+            let span_sec = anchors
+                .iter()
+                .map(|a| a.0)
+                .fold(f64::NEG_INFINITY, f64::max)
+                - anchors.iter().map(|a| a.0).fold(f64::INFINITY, f64::min);
+            let spread = slopes.last().unwrap_or(&med_slope) - slopes.first().unwrap_or(&med_slope);
             if self.version_kind == "original" {
-                // Keep exact 1.00x on natural songs, only auto-adjust if song is genuinely sped up / slowed (>4% drift)
-                if (med_slope - 1.0).abs() > 0.045 {
+                // Only auto-adjust tempo on an "original" track when >= 3 consistent vocal anchors
+                // spanning >= 12s clearly prove a real sped-up/slowed upload (prevents noisy 2-point drift!).
+                if anchors.len() >= 3 && span_sec >= 12.0 && spread <= 0.08 && (med_slope - 1.0).abs() > 0.055 {
                     self.tempo_scale = med_slope;
                     self.version_kind = if med_slope > 1.0 {
                         "speed_up".to_string()
@@ -606,12 +600,18 @@ impl RemixSyncEngine {
                         || media_pos < self.hold_started_media_pos - 1.5
                     {
                         // Vocals entered (or max safety hold reached): release & align smoothly!
-                        if audio.vocal_active && held_dur > 0.15 && held_dur < max_hold - 0.3 {
+                        // Only apply permanent break offset on Remix or extra-intro MV tracks so
+                        // studio-synced original tracks never permanently drift behind after a quiet break!
+                        let allow_shift = self.version_kind != "original"
+                            || (brk.after_line_idx.is_none()
+                                && self.track_duration > self.lrc_duration + 3.5
+                                && self.lrc_duration > 30.0);
+                        if allow_shift && audio.vocal_active && held_dur > 0.15 && held_dur < max_hold - 0.3 {
                             self.dynamic_break_offset -= held_dur;
                         }
                         self.released_breaks.insert(hold_next_idx);
                         self.active_hold_idx = None;
-                        final_lrc = brk.end_time + 0.05;
+                        final_lrc = if allow_shift { brk.end_time + 0.05 } else { base_lrc.max(brk.end_time) };
                     } else {
                         break_hold = true;
                         final_lrc = (brk.end_time - 0.15).max(0.0);

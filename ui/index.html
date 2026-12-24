@@ -374,6 +374,15 @@
               <div class="list-card-preview" id="upd-notes"></div>
             </div>
           </div>
+          <div id="settings-update-progress-wrap" class="update-progress-wrap hidden">
+            <div class="update-progress-meta">
+              <span id="settings-update-stage">...</span>
+              <span id="settings-update-pct" class="update-progress-pct">0%</span>
+            </div>
+            <div class="update-progress-track">
+              <div class="update-progress-fill" id="settings-update-fill"></div>
+            </div>
+          </div>
           <div id="update-actions" class="hidden" style="display:flex;gap:8px;justify-content:flex-end">
             <button class="btn" id="btn-update-exit" data-i18n="update_on_exit_btn">Tải sẵn, áp dụng khi thoát</button>
             <button class="btn accent" id="btn-update-now" data-i18n="update_now_btn">Cập nhật & Khởi động lại</button>
@@ -453,12 +462,13 @@
     </div>
   </div>
 
-  <!-- Wrong Lyrics Top-5 Picker Modal -->
+  <!-- Wrong Lyrics Top-8 Picker Modal -->
   <div class="modal-backdrop hidden" id="modal-wrong">
     <div class="modal-card">
       <div class="modal-header">
         <h3 data-i18n="wrong_modal_title">Chọn lời bài hát đúng</h3>
         <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn" id="btn-wrong-refetch" data-i18n="unpin_refetch_btn">Tìm lại / Bỏ ghim</button>
           <button class="btn accent" id="btn-wrong-listen" data-i18n="menu_listen_audio">Nghe nhạc nhận diện</button>
           <button class="icon-btn modal-close" data-close="modal-wrong">
             <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
@@ -484,6 +494,15 @@
         </div>
         <div class="list-card" style="max-height:180px;overflow-y:auto;align-items:flex-start">
           <div class="list-card-preview" id="mandatory-update-notes" style="margin-top:0"></div>
+        </div>
+        <div id="mandatory-update-progress-wrap" class="update-progress-wrap hidden">
+          <div class="update-progress-meta">
+            <span id="mandatory-update-stage">...</span>
+            <span id="mandatory-update-pct" class="update-progress-pct">0%</span>
+          </div>
+          <div class="update-progress-track">
+            <div class="update-progress-fill" id="mandatory-update-fill"></div>
+          </div>
         </div>
         <div class="list-card-sub" id="mandatory-update-status" style="color:var(--color-accent)"></div>
       </div>

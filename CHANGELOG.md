@@ -1,5 +1,21 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.6
+- **Nâng cấp mạnh mẽ động cơ tự tìm lời & tìm kiếm song ngữ (4 nguồn song song):**
+  - Chạy đồng thời **ZingMP3 + LRCLIB + NetEase + KuGou** (`tokio::join!`) kết hợp chấm điểm 2 giả thuyết (`Tên bài - Ca sĩ` ↔ `Ca sĩ - Tên bài`), không phạt tên kênh YouTube upload lời (`7clouds`, kênh Vietsub/Lyrics...) và không loại nhầm lời Nhật/Hàn/Anh khi tiêu đề có chữ tiếng Việt (`[Vietsub + Lời dịch]`).
+  - Tự động tách tên gốc CJK/Hàn/Nhật trong tiêu đề song ngữ (vd `[Vietsub] Dữ Thiên Tề - Chỉ Tiêm Tiếu || 新·与天齐 - 指尖笑`), bổ sung quy đổi phồn thể ↔ giản thể và **Cầu nối song ngữ tự động** cho cả tự tìm lẫn gõ tên tiếng Việt trong ô tìm kiếm thủ công.
+  - Bổ sung tự tìm lại khi Chrome cập nhật thời lượng thật sau đổi bài và lọc sạch dòng credit đầu bài của KuGou.
+- **Tối ưu tốc độ chạy lời & đồng bộ khớp sát với bài hát đang phát:**
+  - Nâng cấp đồng hồ `PlaybackClock` sang hiệu chỉnh `slew` có giới hạn thời lượng (loại bỏ hoàn toàn dao động vượt ngưỡng giữa các nhịp đồng bộ 1.5 giây).
+  - Khóa cứng tốc độ chuẩn `1.00x` cho các bài bản gốc / MV YouTube (không còn tự chuyển nhầm sang `slowed` / `speed_up` do MV có đoạn intro/outro dài hơn bản studio), chỉ điều chỉnh nhịp tự động khi có đủ mốc giọng hát đồng nhất hoặc bài là bản Remix/Speed Up/Slowed, và không gây lệch vĩnh viễn sau Break Hold.
+  - Tách riêng độ trễ chuyển dòng sớm (`lookahead`) khỏi thời điểm quét chữ Karaoke, kết hợp nội suy `requestAnimationFrame` mượt theo tần số quét màn hình.
+- **Màu Karaoke mới (sáng trắng dần từ trái qua phải):**
+  - Câu hát trong lượt ở chế độ Karaoke chuyển sang **màu trắng tinh (`#ffffff`) lướt mượt từ trái sang phải** trên nền chữ xám mờ, rõ nét trên mọi hình nền.
+- **Sửa mục `Sai lời?` & đồng bộ tức thì sau khi đổi lời:**
+  - Mở `Sai lời?` tự động làm mới tối đa 8 ứng viên online (không còn bị rỗng hoặc kẹt vào cache ghim cũ), bổ sung nút **`Tìm lại / Bỏ ghim`** (đủ 8 ngôn ngữ), hủy ngay tác vụ nền cũ và nhảy tức thì tới đúng đoạn nhạc YouTube đang phát.
+- **Thanh tiến trình cập nhật màu xanh dương nhạt:**
+  - Hiển thị thanh loading màu xanh dương nhạt lấp đầy dần từ trái qua phải theo tiến độ tải byte thực tế (`MB / MB` + `%` + SHA-256) ngay khi người dùng bấm nút cập nhật ở cả tab Cài đặt và cửa sổ Bắt buộc cập nhật.
+
 ## v1.0.5
 - **Giao diện co giãn thông minh khi thu gọn cửa sổ (không còn che khuất nút):**
   - Khi thu nhỏ chiều rộng cửa sổ xuống `≤ 550px`, toàn bộ cụm chức năng thanh trên (Lyric / Karaoke / Video, Sai lời?, Zoom -/+, Cài đặt, Khóa Ghost Mode, menu `⋯`) tự động gộp gọn vào một **nút menu 3 gạch (`≡`)** bên trái trong khi vẫn giữ nguyên 3 nút cửa sổ Thu nhỏ / Phóng to / Đóng luôn hiển thị đầy đủ; bấm `≡` sẽ mở bảng đầy đủ mọi tính năng có thanh cuộn mượt.

@@ -191,6 +191,41 @@ impl LyricsCache {
         }
     }
 
+    pub fn delete_stable(
+        &self,
+        video_id: &str,
+        track: &str,
+        artist: &str,
+        duration: f64,
+        legacy_title: &str,
+        legacy_artist: &str,
+    ) {
+        let mut keys = Vec::new();
+        let vid = video_id.trim();
+        if VALID_YT_ID_RE.is_match(vid) {
+            keys.push(format!("vid_{vid}"));
+        }
+        if !track.is_empty() {
+            if duration > 20.0 {
+                keys.push(build_stable_cache_key("", track, artist, duration));
+            }
+            keys.push(build_stable_cache_key("", track, artist, 0.0));
+        }
+        if !legacy_title.is_empty() {
+            keys.push(md5_hex(&format!(
+                "{} - {}",
+                legacy_title.trim().to_lowercase(),
+                legacy_artist.trim().to_lowercase()
+            )));
+        }
+        for k in keys {
+            let p = self.key_path(&k);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
     pub fn get_translation(&self, lrc_fingerprint: &str, target_lang: &str) -> Option<CachedTranslation> {
         let k = format!("trans_{}", md5_hex(&format!("{lrc_fingerprint}|{target_lang}")));
         let val = self.read_json(&k)?;

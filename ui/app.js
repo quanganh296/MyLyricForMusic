@@ -21,6 +21,7 @@ const state = {
   isPlaying: false,
   position: 0,
   lrcTime: 0,
+  lastTickPerfMs: 0,
   duration: 0,
   playbackRate: 1.0,
   tempoScale: 1.0,
@@ -467,10 +468,10 @@ function updateWrongButtonVisibility() {
     if (dot) dot.classList.add("hidden");
     return;
   }
-  const showWarn = !lyr || lyr.uncertain || (lyr.candidates && lyr.candidates.length > 1);
-  btn.classList.toggle("hidden", !showWarn);
-  btn.classList.toggle("warn", !lyr || lyr.uncertain);
-  if (dot) dot.classList.toggle("hidden", !(!lyr || lyr.uncertain));
+  const isUncertain = !lyr || lyr.uncertain;
+  btn.classList.remove("hidden");
+  btn.classList.toggle("warn", isUncertain);
+  if (dot) dot.classList.toggle("hidden", !isUncertain);
 }
 
 // ============================================================================
@@ -901,38 +902,88 @@ function renderPlaylistModal() {
   });
 }
 
-function renderWrongLyricsModal() {
-  const box = $("wrong-candidates-list");
-  box.innerHTML = "";
-  const cands = state.lyrics?.candidates || [];
-  if (cands.length === 0) {
-    box.innerHTML = `<div class="list-card-sub">${tr(lang(), "no_lyrics")}</div>`;
-    return;
+function findLineIdxForTime(lines, sec) {
+  if (!Array.isArray(lines) || lines.length === 0) return -1;
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((lines[mid]?.time ?? 0) <= sec) lo = mid + 1;
+    else hi = mid;
   }
-  cands.forEach((c, idx) => {
-    const diffStr = c.dur_diff != null ? `Δ${c.dur_diff.toFixed(1)}s` : "";
-    const pct = `${Math.round((c.confidence || 0) * 100)}%`;
-    const card = document.createElement("div");
-    card.className = "list-card";
-    card.innerHTML = `
-      <div class="list-card-info">
-        <div class="list-card-title">${c.title} — ${c.artist || "Unknown"}</div>
-        <div class="list-card-sub">${c.source} • ${pct} ${diffStr}</div>
-        <div class="list-card-preview">${(c.preview || "").replace(/</g, "&lt;")}</div>
-      </div>
-      <button class="btn accent">${tr(lang(), "pin_apply_btn")}</button>
-    `;
-    card.querySelector("button").onclick = async () => {
-      try {
-        await invoke("select_lyric_candidate", { candidateIndex: idx });
-        closeModal("modal-wrong");
-        showToast("Pinned");
-      } catch (e) {
-        showToast(String(e));
+  return lo === 0 ? -1 : lo - 1;
+}
+
+async function renderWrongLyricsModal() {
+  const box = $("wrong-candidates-list");
+  const renderList = (cands) => {
+    box.innerHTML = "";
+    if (!cands || cands.length === 0) {
+      box.innerHTML = `<div class="list-card-sub">${tr(lang(), "no_lyrics")}</div>`;
+      return;
+    }
+    cands.forEach((c, idx) => {
+      const diffStr = c.dur_diff != null ? `Δ${c.dur_diff.toFixed(1)}s` : "";
+      const pct = `${Math.round((c.confidence || 0) * 100)}%`;
+      const card = document.createElement("div");
+      card.className = "list-card";
+      card.innerHTML = `
+        <div class="list-card-info">
+          <div class="list-card-title">${c.title} — ${c.artist || "Unknown"}</div>
+          <div class="list-card-sub">${c.source} • ${pct} ${diffStr}</div>
+          <div class="list-card-preview">${(c.preview || "").replace(/</g, "&lt;")}</div>
+        </div>
+        <button class="btn accent">${tr(lang(), "pin_apply_btn")}</button>
+      `;
+      card.querySelector("button").onclick = async () => {
+        try {
+          await invoke("select_lyric_candidate", { candidateIndex: idx });
+          closeModal("modal-wrong");
+          showToast("Pinned");
+        } catch (e) {
+          showToast(String(e));
+        }
+      };
+      box.appendChild(card);
+    });
+  };
+
+  let cands = state.lyrics?.candidates || [];
+  if (state.track && cands.length <= 1) {
+    box.innerHTML = `<div class="list-card-sub">...</div>`;
+    try {
+      const fresh = await invoke("refresh_lyric_candidates");
+      if (Array.isArray(fresh) && fresh.length > 0) {
+        cands = fresh;
+        if (state.lyrics) state.lyrics.candidates = fresh;
       }
-    };
-    box.appendChild(card);
-  });
+    } catch {}
+  }
+  renderList(cands);
+}
+
+function updateProgressBars(prog) {
+  const pct = Math.max(0, Math.min(100, Number(prog?.percent) || 0));
+  const dlMb = prog?.downloaded_bytes ? (prog.downloaded_bytes / 1048576).toFixed(1) : null;
+  const totMb = prog?.total_bytes ? (prog.total_bytes / 1048576).toFixed(1) : null;
+  const sizeHint = dlMb && totMb ? ` (${dlMb} / ${totMb} MB)` : dlMb ? ` (${dlMb} MB)` : "";
+  const stage = prog?.stage || "downloading";
+  let label = `${tr(lang(), "upd_stage_dl")}${sizeHint}`;
+  if (stage === "verifying") label = tr(lang(), "upd_stage_verify");
+  else if (stage === "installing") label = tr(lang(), "upd_stage_install");
+  else if (stage === "done") label = tr(lang(), "upd_stage_done");
+
+  for (const prefix of ["settings-update", "mandatory-update"]) {
+    const wrap = $(`${prefix}-progress-wrap`);
+    const fill = $(`${prefix}-fill`);
+    const pctEl = $(`${prefix}-pct`);
+    const stEl = $(`${prefix}-stage`);
+    if (wrap && !wrap.classList.contains("hidden")) {
+      if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+      if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+      if (stEl) stEl.textContent = label;
+    }
+  }
 }
 
 function showMandatoryUpdateModal(rel) {
@@ -948,6 +999,8 @@ function showMandatoryUpdateModal(rel) {
   $("mandatory-ver-badge").textContent = rel.tag_name || "New";
   $("mandatory-update-notes").textContent = rel.notes || "";
   $("mandatory-update-status").textContent = "";
+  $("mandatory-update-progress-wrap")?.classList.add("hidden");
+  if ($("mandatory-update-fill")) $("mandatory-update-fill").style.width = "0%";
   $("modal-mandatory-update").classList.remove("hidden");
 }
 
@@ -1203,20 +1256,39 @@ function bindEvents() {
   };
   $("btn-update-now").onclick = async () => {
     if (!state.pendingRelease) return;
-    showToast("Downloading update...");
+    const bNow = $("btn-update-now");
+    const bExit = $("btn-update-exit");
+    bNow.disabled = true;
+    bExit.disabled = true;
+    $("settings-update-progress-wrap").classList.remove("hidden");
+    updateProgressBars({ percent: 2, stage: "downloading", downloaded_bytes: 0, total_bytes: 0 });
     try {
       await invoke("install_update", { release: state.pendingRelease, restartNow: true });
     } catch (e) {
+      bNow.disabled = false;
+      bExit.disabled = false;
+      $("settings-update-progress-wrap").classList.add("hidden");
       showToast(String(e), 4000);
     }
   };
   $("btn-update-exit").onclick = async () => {
     if (!state.pendingRelease) return;
-    showToast("Staging update for exit...");
+    const bNow = $("btn-update-now");
+    const bExit = $("btn-update-exit");
+    bNow.disabled = true;
+    bExit.disabled = true;
+    $("settings-update-progress-wrap").classList.remove("hidden");
+    updateProgressBars({ percent: 2, stage: "downloading", downloaded_bytes: 0, total_bytes: 0 });
     try {
       await invoke("install_update", { release: state.pendingRelease, restartNow: false });
+      updateProgressBars({ percent: 100, stage: "done" });
       showToast("Update ready on exit");
+      bNow.disabled = false;
+      bExit.disabled = false;
     } catch (e) {
+      bNow.disabled = false;
+      bExit.disabled = false;
+      $("settings-update-progress-wrap").classList.add("hidden");
       showToast(String(e), 4000);
     }
   };
@@ -1306,6 +1378,16 @@ function bindEvents() {
     updatePlaylistPill();
   };
 
+  $("btn-wrong-refetch").onclick = async () => {
+    closeModal("modal-wrong");
+    showToast("...", 2500);
+    try {
+      await invoke("unpin_and_refetch_lyrics");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
   $("btn-wrong-listen").onclick = async () => {
     closeModal("modal-wrong");
     showToast(tr(lang(), "listening_audio"), 3500);
@@ -1317,12 +1399,18 @@ function bindEvents() {
   $("btn-force-update-now").onclick = async () => {
     if (!state.pendingRelease) return;
     const btn = $("btn-force-update-now");
+    const exitBtn = $("btn-force-exit");
     btn.disabled = true;
-    $("mandatory-update-status").textContent = tr(lang(), "mandatory_downloading");
+    if (exitBtn) exitBtn.disabled = true;
+    $("mandatory-update-status").textContent = "";
+    $("mandatory-update-progress-wrap").classList.remove("hidden");
+    updateProgressBars({ percent: 2, stage: "downloading", downloaded_bytes: 0, total_bytes: 0 });
     try {
       await invoke("install_update", { release: state.pendingRelease, restartNow: true });
     } catch (e) {
       btn.disabled = false;
+      if (exitBtn) exitBtn.disabled = false;
+      $("mandatory-update-progress-wrap").classList.add("hidden");
       $("mandatory-update-status").textContent = String(e);
     }
   };
@@ -1366,6 +1454,7 @@ async function subscribeBackendEvents() {
     if (state.mandatoryUpdateActive) return;
     state.position = t.position;
     state.lrcTime = t.lrc_time;
+    state.lastTickPerfMs = performance.now();
     state.duration = t.duration;
     state.isPlaying = t.is_playing;
     state.playbackRate = t.playback_rate || 1.0;
@@ -1478,9 +1567,19 @@ async function subscribeBackendEvents() {
 
   await listen("lyrics-updated", ({ payload }) => {
     state.lyrics = payload;
+    if (state.track && payload && !payload.uncertain && payload.parsed_title) {
+      const arts = Array.isArray(payload.parsed_artists) ? payload.parsed_artists.filter(Boolean) : [];
+      const cleanDisp = arts.length > 0 ? `${payload.parsed_title} — ${arts.join(", ")}` : payload.parsed_title;
+      if (cleanDisp && cleanDisp !== state.track.display_title) {
+        state.track.display_title = cleanDisp;
+        updateTrackHeader();
+      }
+    }
     clearLyricViewport();
     updateWrongButtonVisibility();
-    updateLyricWindow(-1, false);
+    const curSec = Number.isFinite(state.position) && state.position > 0 ? state.position : state.lrcTime || 0;
+    const initIdx = payload && !payload.uncertain ? findLineIdxForTime(payload.lines, curSec) : -1;
+    updateLyricWindow(initIdx, false);
   });
 
   await listen("translation-updated", ({ payload }) => {
@@ -1526,6 +1625,10 @@ async function subscribeBackendEvents() {
     if (payload) showMandatoryUpdateModal(payload);
   });
 
+  await listen("update-progress", ({ payload }) => {
+    updateProgressBars(payload);
+  });
+
   await listen("update-available", ({ payload }) => {
     if (payload) showMandatoryUpdateModal(payload);
   });
@@ -1540,10 +1643,30 @@ async function subscribeBackendEvents() {
 // Bootstrap
 // ============================================================================
 
+function startSmoothKaraokeRaf() {
+  const frame = (nowMs) => {
+    if (
+      !state.mandatoryUpdateActive &&
+      state.isPlaying &&
+      state.config?.display_mode === 3 &&
+      state.activeLineIdx >= 0 &&
+      state.lastTickPerfMs > 0
+    ) {
+      const dt = Math.max(0, Math.min(0.18, (nowMs - state.lastTickPerfMs) / 1000));
+      const rate = Math.max(0.25, (state.playbackRate || 1.0) * (state.tempoScale || 1.0));
+      const interpLrc = state.lrcTime + dt * rate;
+      updateKaraokeVisual(state.activeLineIdx, state.lineProgress, state.wordIdx, interpLrc);
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
 async function init() {
   bindEvents();
   initVideoEvents();
   await subscribeBackendEvents();
+  startSmoothKaraokeRaf();
 
   const boot = await invoke("get_bootstrap_state");
   state.config = boot.config;

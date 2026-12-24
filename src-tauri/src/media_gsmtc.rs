@@ -80,6 +80,7 @@ pub struct PlaybackClock {
     is_playing: bool,
     base_rate: f64,
     slew_rate_adjust: f64,
+    slew_duration_sec: f64,
     last_raw_pos: f64,
     last_compensated_pos: f64,
     last_age_ms: f64,
@@ -101,6 +102,7 @@ impl PlaybackClock {
             is_playing: false,
             base_rate: 1.0,
             slew_rate_adjust: 0.0,
+            slew_duration_sec: 0.0,
             last_raw_pos: 0.0,
             last_compensated_pos: 0.0,
             last_age_ms: 0.0,
@@ -115,6 +117,7 @@ impl PlaybackClock {
         self.is_playing = is_playing;
         self.base_rate = 1.0;
         self.slew_rate_adjust = 0.0;
+        self.slew_duration_sec = 0.0;
         self.last_raw_pos = initial_pos.max(0.0);
         self.last_compensated_pos = initial_pos.max(0.0);
         self.last_age_ms = 0.0;
@@ -130,8 +133,11 @@ impl PlaybackClock {
             return self.anchor_pos.max(0.0);
         }
         let dt = now.saturating_duration_since(self.anchor_instant).as_secs_f64();
-        let eff_rate = (self.base_rate + self.slew_rate_adjust).clamp(0.25, 4.0);
-        (self.anchor_pos + dt * eff_rate).max(0.0)
+        // Bounded slew: absorbs drift smoothly over `slew_duration_sec`, then coasts at EXACT
+        // `base_rate` with ZERO overshoot or sawtooth oscillation between 1.5s GSMTC polls!
+        let slew_dt = dt.min(self.slew_duration_sec);
+        let slew_offset = slew_dt * self.slew_rate_adjust;
+        (self.anchor_pos + dt * self.base_rate + slew_offset).max(0.0)
     }
 
     /// Synchronizes local clock from a GSMTC snapshot with anti-jump resume guard & <200ms slew.
@@ -169,6 +175,7 @@ impl PlaybackClock {
             self.is_playing = is_playing;
             self.base_rate = rate;
             self.slew_rate_adjust = 0.0;
+            self.slew_duration_sec = 0.0;
             self.last_drift_ms = 0.0;
             self.initialized = true;
             return;
@@ -187,6 +194,7 @@ impl PlaybackClock {
             self.anchor_pos = target_pos;
             self.anchor_instant = now_mono;
             self.slew_rate_adjust = 0.0;
+            self.slew_duration_sec = 0.0;
             return;
         }
 
@@ -196,6 +204,7 @@ impl PlaybackClock {
             self.anchor_pos = local_now;
             self.anchor_instant = now_mono;
             self.slew_rate_adjust = 0.0;
+            self.slew_duration_sec = 0.0;
             return;
         }
 
@@ -204,15 +213,20 @@ impl PlaybackClock {
             self.anchor_pos = target_pos;
             self.anchor_instant = now_mono;
             self.slew_rate_adjust = 0.0;
+            self.slew_duration_sec = 0.0;
         } else if err.abs() >= 0.015 {
-            // Smooth slew over ~0.6s so lyrics never stutter or micro-jump
+            // Exact bounded slew over 0.50s: eliminates micro-jumps with ZERO overshoot afterward!
+            let dur = 0.50;
+            let adj = (err / dur).clamp(-0.35, 0.35);
             self.anchor_pos = local_now;
             self.anchor_instant = now_mono;
-            self.slew_rate_adjust = (err / 0.6).clamp(-0.18, 0.18);
+            self.slew_rate_adjust = adj;
+            self.slew_duration_sec = if adj.abs() > 1e-6 { (err / adj).clamp(0.0, 0.85) } else { 0.0 };
         } else {
             self.anchor_pos = local_now;
             self.anchor_instant = now_mono;
             self.slew_rate_adjust = 0.0;
+            self.slew_duration_sec = 0.0;
         }
     }
 
@@ -224,6 +238,8 @@ impl PlaybackClock {
         track_offset_ms: i32,
     ) -> SyncDebugInfo {
         let local_pos = self.current_position(now_mono);
+        let dt = now_mono.saturating_duration_since(self.anchor_instant).as_secs_f64();
+        let active_slew = if dt < self.slew_duration_sec { self.slew_rate_adjust } else { 0.0 };
         SyncDebugInfo {
             raw_gsmtc_pos: self.last_raw_pos,
             compensated_pos: self.last_compensated_pos,
@@ -236,7 +252,7 @@ impl PlaybackClock {
             track_offset_ms,
             total_offset_ms: lookahead_ms + device_offset_ms + track_offset_ms,
             is_playing: self.is_playing,
-            slew_rate: self.base_rate + self.slew_rate_adjust,
+            slew_rate: self.base_rate + active_slew,
         }
     }
 }

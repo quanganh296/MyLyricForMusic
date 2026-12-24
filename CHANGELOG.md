@@ -1,5 +1,14 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.5
+- **Giao diện co giãn thông minh khi thu gọn cửa sổ (không còn che khuất nút):**
+  - Khi thu nhỏ chiều rộng cửa sổ xuống `≤ 550px`, toàn bộ cụm chức năng thanh trên (Lyric / Karaoke / Video, Sai lời?, Zoom -/+, Cài đặt, Khóa Ghost Mode, menu `⋯`) tự động gộp gọn vào một **nút menu 3 gạch (`≡`)** bên trái trong khi vẫn giữ nguyên 3 nút cửa sổ Thu nhỏ / Phóng to / Đóng luôn hiển thị đầy đủ; bấm `≡` sẽ mở bảng đầy đủ mọi tính năng có thanh cuộn mượt.
+  - Khi thu nhỏ chiều rộng xuống `≤ 485px`, thanh âm lượng phía dưới tự động rút gọn chỉ còn **biểu tượng chiếc loa** gọn gàng; bấm vào biểu tượng loa sẽ bật bảng điều khiển âm thanh đầy đủ (thanh kéo âm lượng, tắt tiếng, chọn thiết bị đầu ra, % pin Bluetooth).
+- **Tinh gọn thanh điều khiển phát nhạc:**
+  - Xóa bỏ 2 nút tua `-10s` / `+10s`, giữ cụm 3 nút gọn đẹp `Trước / Phát-Dừng / Tiếp` và chống ngắt dòng chữ trên các chip trạng thái.
+- **Cải thiện tách tên bài hát dạng `Tên bài - by Ca sĩ`:**
+  - Nhận diện chuẩn định dạng `Orange - by 7!!` → bài hát `Orange`, ca sĩ `7!!` thay vì đảo ngược sang `by 7!! — Orange`.
+
 ## v1.0.4
 - **Sửa triệt để lỗi ứng dụng tự tắt đột ngột sau ~10 phút nghe nhạc:**
   - Sửa lỗi vòng đời Windows COM (`ComGuard`) trước đó gọi `CoUninitialize()` kể cả khi `CoInitializeEx` trả `RPC_E_CHANGED_MODE` (gây hủy apartment COM của Tauri/WebView2 sau nhiều chu kỳ quét âm thanh 6.6 giây), đồng thời cách ly hoàn toàn quét thiết bị âm thanh & pin Bluetooth sang `spawn_blocking`.

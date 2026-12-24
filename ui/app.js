@@ -97,8 +97,8 @@ function applyVisualConfig() {
   shell.classList.toggle("always-top-bar", !!cfg.always_show_controls);
   shell.classList.toggle("dock-pill", cfg.dock_mode === "top" || cfg.dock_mode === "bottom");
 
-  // Segmented mode buttons
-  document.querySelectorAll("#mode-segmented .seg-btn").forEach((btn) => {
+  // Segmented mode buttons (sync BOTH main top bar & compact hamburger menu!)
+  document.querySelectorAll("#mode-segmented .seg-btn, #menu-mode-segmented .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", Number(btn.dataset.mode) === cfg.display_mode);
   });
 
@@ -460,14 +460,17 @@ function updatePlaylistPill() {
 
 function updateWrongButtonVisibility() {
   const btn = $("btn-wrong-lyrics");
+  const dot = $("compact-warn-dot");
   const lyr = state.lyrics;
   if (!state.track) {
     btn.classList.add("hidden");
+    if (dot) dot.classList.add("hidden");
     return;
   }
   const showWarn = !lyr || lyr.uncertain || (lyr.candidates && lyr.candidates.length > 1);
   btn.classList.toggle("hidden", !showWarn);
   btn.classList.toggle("warn", !lyr || lyr.uncertain);
+  if (dot) dot.classList.toggle("hidden", !(!lyr || lyr.uncertain));
 }
 
 // ============================================================================
@@ -953,12 +956,15 @@ function showMandatoryUpdateModal(rel) {
 // ============================================================================
 
 function bindEvents() {
-  // Segmented Mode Buttons
-  document.querySelectorAll("#mode-segmented .seg-btn").forEach((btn) => {
+  // Segmented Mode Buttons (main top bar AND compact hamburger menu!)
+  document.querySelectorAll("#mode-segmented .seg-btn, #menu-mode-segmented .seg-btn").forEach((btn) => {
     btn.onclick = async () => {
       const m = Number(btn.dataset.mode);
       state.config.display_mode = m;
       applyVisualConfig();
+      if (btn.closest("#menu-mode-segmented")) {
+        closeAllPopovers();
+      }
       await invoke("update_config", { newConfig: state.config }).catch(() => {});
       if (m === 1 && !state.internalVideoActive && state.track) {
         if (!state.mirrorVideoActive || state.mirrorVideoTrackKey !== state.track.track_key) {
@@ -969,7 +975,7 @@ function bindEvents() {
     };
   });
 
-  // Font Zoom - / + (both main top bar and pill mini hover controls)
+  // Font Zoom - / + (main top bar, compact hamburger menu, and pill mini controls)
   const zoomFont = async (delta) => {
     state.config.font_size = Math.max(13, Math.min(40, (state.config.font_size || 21) + delta));
     applyVisualConfig();
@@ -977,28 +983,43 @@ function bindEvents() {
   };
   $("btn-zoom-out").onclick = () => zoomFont(-2);
   $("btn-zoom-in").onclick = () => zoomFont(2);
+  $("m-zoom-out").onclick = () => zoomFont(-2);
+  $("m-zoom-in").onclick = () => zoomFont(2);
   $("pill-zoom-out").onclick = () => zoomFont(-2);
   $("pill-zoom-in").onclick = () => zoomFont(2);
 
-  // Settings, Lock/Ghost, Overflow Menu, Window Controls
+  // Settings, Lock/Ghost, Overflow & Compact Hamburger Menu, Window Controls
   $("btn-settings").onclick = () => openModal("modal-settings");
+  $("m-open-settings").onclick = () => openModal("modal-settings");
   $("btn-wrong-lyrics").onclick = () => openModal("modal-wrong");
   $("playlist-pill").onclick = () => openModal("modal-playlist");
 
-  $("btn-lock").onclick = () => {
+  const toggleGhost = () => {
     const next = !state.ghostMode;
     invoke("set_ghost_mode", { enabled: next });
   };
+  $("btn-lock").onclick = toggleGhost;
+  $("m-toggle-lock").onclick = () => {
+    closeAllPopovers();
+    toggleGhost();
+  };
 
-  const toggleOverflow = (ev) => {
+  const toggleOverflow = (ev, alignLeft = false) => {
     ev.stopPropagation();
     $("audio-popup").classList.add("hidden");
     const m = $("overflow-menu");
+    m.classList.toggle("anchor-left", alignLeft);
     const hidden = m.classList.toggle("hidden");
     $("app-shell").classList.toggle("menu-open", !hidden);
   };
-  $("btn-more").onclick = toggleOverflow;
-  $("pill-more").onclick = toggleOverflow;
+  $("btn-more").onclick = (ev) => toggleOverflow(ev, false);
+  $("pill-more").onclick = (ev) => toggleOverflow(ev, false);
+  $("btn-compact-menu").onclick = (ev) => toggleOverflow(ev, true);
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 550) {
+      $("overflow-menu")?.classList.remove("anchor-left");
+    }
+  });
 
   $("btn-win-min").onclick = () => invoke("window_minimize");
   $("pill-min").onclick = () => invoke("window_minimize");
@@ -1077,16 +1098,6 @@ function bindEvents() {
     if (state.internalVideoActive) playNextPlaylistTrack(1);
     else invoke("media_control", { action: "next", value: null });
   };
-  const seekRelative = (delta) => {
-    if (state.internalVideoActive) {
-      const v = $("video-player");
-      v.currentTime = Math.max(0, (v.currentTime || 0) + delta);
-    } else {
-      invoke("media_control", { action: "seek_rel", value: delta });
-    }
-  };
-  $("btn-rew10").onclick = () => seekRelative(-10);
-  $("btn-fwd10").onclick = () => seekRelative(10);
 
   // Interactive 2px Seek Bar
   $("seek-bar").onclick = (ev) => {
@@ -1132,7 +1143,12 @@ function bindEvents() {
 
   // Click outside closes popovers
   document.addEventListener("click", (ev) => {
-    if (!ev.target.closest("#overflow-menu") && !ev.target.closest("#btn-more") && !ev.target.closest("#pill-more")) {
+    if (
+      !ev.target.closest("#overflow-menu") &&
+      !ev.target.closest("#btn-more") &&
+      !ev.target.closest("#pill-more") &&
+      !ev.target.closest("#btn-compact-menu")
+    ) {
       $("overflow-menu").classList.add("hidden");
     }
     if (!ev.target.closest("#audio-popup") && !ev.target.closest("#btn-audio-chip")) {
@@ -1481,6 +1497,7 @@ async function subscribeBackendEvents() {
   await listen("ghost-changed", ({ payload }) => {
     state.ghostMode = !!payload;
     $("btn-lock").classList.toggle("active", state.ghostMode);
+    if ($("m-toggle-lock")) $("m-toggle-lock").classList.toggle("active", state.ghostMode);
     if (state.ghostMode) {
       showToast(tr(lang(), "ghost_active_hint"), 2600);
     }

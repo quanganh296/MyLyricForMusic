@@ -172,6 +172,12 @@ static HAS_FEAT_RE: Lazy<Regex> = Lazy::new(|| {
 static INLINE_FEAT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\s*\b(?:ft\.?|feat\.?|featuring)\s+(.+)$").unwrap()
 });
+static INLINE_BY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^(.{2,80}?)\s+by\s+(.{2,60})$").unwrap()
+});
+static BY_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^by\s+(.+)$").unwrap()
+});
 static PAREN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\(\[\{（［]([^)\]\}）］]*)[\)\]\}）］]").unwrap());
 static LENT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"【([^】]*)】").unwrap());
 static CJK_QUOTE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[「『《〈]([^」』》〉]{1,60})[」』》〉]").unwrap());
@@ -561,6 +567,9 @@ pub fn parse_track_metadata(
         if let Some(m) = INLINE_FEAT_RE.captures(seg0) {
             title_out = seg0[..m.get(0).unwrap().start()].trim().to_string();
             artists_out.extend(split_artist_names(&m[1]));
+        } else if let Some(m) = INLINE_BY_RE.captures(seg0) {
+            title_out = m[1].trim().to_string();
+            artists_out.extend(split_artist_names(m[2].trim()));
         } else {
             title_out = seg0.clone();
         }
@@ -607,12 +616,22 @@ pub fn parse_track_metadata(
             .map(|(i, _)| i)
             .collect();
 
+        let by_indices: Vec<usize> = content_segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| BY_PREFIX_RE.is_match(s.trim()))
+            .map(|(i, _)| i)
+            .collect();
+
         let mut title_idx: Option<usize> = content_segments
             .iter()
             .position(|s| cjk_quoted.contains(&normalize_unicode_text(s)));
         let artist_idx: Option<usize>;
 
-        if !feat_indices.is_empty() && title_idx.is_none() {
+        if !by_indices.is_empty() && title_idx.is_none() {
+            artist_idx = Some(by_indices[0]);
+            title_idx = (0..content_segments.len()).find(|&i| Some(i) != artist_idx);
+        } else if !feat_indices.is_empty() && title_idx.is_none() {
             artist_idx = Some(feat_indices[0]);
             title_idx = (0..content_segments.len()).find(|&i| Some(i) != artist_idx);
         } else if !chan_indices.is_empty() && title_idx.is_none() {
@@ -644,10 +663,13 @@ pub fn parse_track_metadata(
         }
 
         if let Some(ai) = artist_idx {
-            let seg_a = &content_segments[ai];
-            artists_out = split_artist_names(seg_a);
-            if artists_out.is_empty() && !is_record_label_or_channel(seg_a) {
-                artists_out.push(seg_a.clone());
+            let seg_a = BY_PREFIX_RE
+                .replace(content_segments[ai].trim(), "$1")
+                .trim()
+                .to_string();
+            artists_out = split_artist_names(&seg_a);
+            if artists_out.is_empty() && !is_record_label_or_channel(&seg_a) {
+                artists_out.push(seg_a);
             }
         }
     }
@@ -2101,6 +2123,22 @@ impl LyricsProvider {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod by_artist_tests {
+    use super::*;
+
+    #[test]
+    fn parses_title_by_artist_patterns() {
+        let p1 = parse_track_metadata("Orange - by 7!! (Lyrics)", "", None);
+        assert_eq!(p1.title, "Orange");
+        assert_eq!(p1.artists, vec!["7!!"]);
+
+        let p2 = parse_track_metadata("Orange by 7!!", "", None);
+        assert_eq!(p2.title, "Orange");
+        assert_eq!(p2.artists, vec!["7!!"]);
     }
 }
 

@@ -47,7 +47,8 @@
           <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
         <button class="icon-btn" id="btn-win-max" title="Maximize / Restore">
-          <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+          <svg id="icon-win-max" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+          <svg id="icon-win-restore" class="hidden" viewBox="0 0 24 24"><rect x="4" y="8" width="12" height="12" rx="1.8"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/></svg>
         </button>
         <button class="icon-btn danger" id="btn-win-close" title="Close">
           <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
@@ -170,9 +171,9 @@
     <button class="menu-item" id="m-hide-tray"><span data-i18n="menu_hide_tray">Thu xuống khay hệ thống</span></button>
   </div>
 
-  <!-- Audio Output & Master Volume Popup -->
+  <!-- Music Volume & Audio Output Popup -->
   <div class="audio-popup hidden" id="audio-popup">
-    <div class="popup-title" data-i18n="audio_popup_title">Âm thanh & Thiết bị xuất</div>
+    <div class="popup-title" id="music-vol-title" data-i18n="music_volume_label">Âm lượng nhạc</div>
     <div class="vol-row">
       <button class="icon-btn" id="btn-mute-toggle" title="Mute">
         <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
@@ -292,9 +293,11 @@
           </div>
           <div class="form-row">
             <label data-i18n="manual_tempo_label">Tốc độ nhịp thủ công (Tempo)</label>
-            <div style="display:flex;align-items:center;gap:8px">
-              <input type="range" id="cfg-manual-tempo" min="75" max="135" value="100" />
-              <span id="cfg-manual-tempo-val" class="time-label">1.00x</span>
+            <div style="display:flex;align-items:center;gap:6px">
+              <input type="range" id="cfg-manual-tempo" min="0.50" max="2.00" step="0.01" value="1.00" style="width:110px" />
+              <input type="text" inputmode="decimal" class="field-input" id="cfg-manual-tempo-num" value="1.00" style="width:66px;text-align:right;font-variant-numeric:tabular-nums" placeholder="0.75" />
+              <span class="time-label">x</span>
+              <button type="button" class="btn" id="btn-tempo-reset" style="padding:4px 8px;font-size:11px">1.00x</button>
             </div>
           </div>
           <div class="form-row">

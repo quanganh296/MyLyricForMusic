@@ -129,6 +129,7 @@ pub struct BootstrapState {
     pub mandatory_update: Option<ReleaseInfo>,
     pub ghost_mode: bool,
     pub debug_hud: bool,
+    pub window_maximized: bool,
 }
 
 pub struct AppState {
@@ -149,6 +150,7 @@ pub struct AppState {
     pub current_translation: Arc<Mutex<Option<TranslationBundle>>>,
     pub current_track: Arc<Mutex<Option<TrackChangedPayload>>>,
     pub current_device_id: Arc<Mutex<String>>,
+    pub last_music_app_id: Arc<Mutex<String>>,
     pub generation_id: Arc<AtomicU64>,
     pub wasapi_active: Arc<AtomicBool>,
     pub hotkeys_enabled: Arc<AtomicBool>,
@@ -156,6 +158,7 @@ pub struct AppState {
     pub debug_hud: Arc<AtomicBool>,
     pub window_visible: Arc<AtomicBool>,
     pub window_minimized: Arc<AtomicBool>,
+    pub window_maximized: Arc<AtomicBool>,
     pub hidden_by_fullscreen: Arc<AtomicBool>,
     pub saved_normal_rect: Arc<Mutex<Option<RectGeom>>>,
     pub pending_update_path: Arc<Mutex<Option<PathBuf>>>,
@@ -229,7 +232,61 @@ fn apply_acrylic_to_window(win: &WebviewWindow, cfg: &AppConfig) {
     }
 }
 
+fn is_window_effectively_maximized(win: &WebviewWindow) -> bool {
+    if win.is_maximized().unwrap_or(false) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        if win_native::is_window_zoomed(hwnd.0 as isize) {
+            return true;
+        }
+        if let Ok(size) = win.outer_size() {
+            let work = win_native::get_monitor_work_area(hwnd.0 as isize);
+            if (size.width as i32) >= work.width - 24 && (size.height as i32) >= work.height - 24 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Synchronizes always-on-top Z-order and Win32 DWM attributes whenever the window enters or leaves
+/// maximized / full-screen-cover state so `Alt+Tab` cleanly brings other windows on top while maximized,
+/// and restores floating always-on-top behavior when unmaximized.
+fn sync_maximized_window_state(
+    win: &WebviewWindow,
+    state: &AppState,
+    target_override: Option<bool>,
+) -> bool {
+    let is_max = target_override.unwrap_or_else(|| is_window_effectively_maximized(win));
+    let want_topmost = !is_max;
+    let prev_max = state.window_maximized.swap(is_max, Ordering::AcqRel);
+
+    #[cfg(windows)]
+    let topmost_mismatch = win
+        .hwnd()
+        .map(|h| win_native::is_window_topmost(h.0 as isize) != want_topmost)
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let topmost_mismatch = false;
+
+    if prev_max != is_max || topmost_mismatch || target_override.is_some() {
+        let _ = win.set_always_on_top(want_topmost);
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            win_native::apply_maximized_window_attrs(hwnd.0 as isize, is_max);
+        }
+        let _ = win.emit("maximized-changed", is_max);
+    }
+    is_max
+}
+
 fn apply_dock_geometry(win: &WebviewWindow, state: &AppState, mode: &str) {
+    if (mode == "top" || mode == "bottom") && is_window_effectively_maximized(win) {
+        let _ = win.unmaximize();
+        sync_maximized_window_state(win, state, Some(false));
+    }
     let mut cfg = state.config.lock().unwrap();
     let prev_mode = cfg.dock_mode.clone();
     cfg.dock_mode = mode.to_string();
@@ -397,10 +454,16 @@ async fn run_track_lyric_pipeline(
 
     if let Some(res) = result.clone() {
         {
+            // If we found the exact Remix LRC itself (not original fallback), lock tempo to 1.00x!
+            let eff_vkind = if res.version_kind == "remix" && !res.remix_matched_original {
+                "original"
+            } else {
+                res.version_kind.as_str()
+            };
             let mut eng = state.remix_engine.lock().unwrap();
             eng.set_enabled(auto_remix);
             eng.configure_track(
-                &res.version_kind,
+                eff_vkind,
                 res.explicit_tempo_scale,
                 saved_tempo,
                 duration,
@@ -414,6 +477,7 @@ async fn run_track_lyric_pipeline(
         }
         *state.current_lyrics.lock().unwrap() = Some(res.clone());
         *state.current_translation.lock().unwrap() = None;
+        state.sync_dirty.store(true, Ordering::Release);
         let _ = app.emit("lyrics-updated", &res);
 
         // Kick off whole-song contextual LLM translation if needed
@@ -459,24 +523,26 @@ async fn run_track_lyric_pipeline(
     // Vocal-triggered 2-stage AcoustID + offline Whisper alignment so lyric speed & cut-intro offset auto-lock!
     let needs_id = result.as_ref().map(|r| r.uncertain || r.lines.is_empty()).unwrap_or(true);
     let has_anchors = result.as_ref().map(|r| r.caption_anchors.len() >= 2).unwrap_or(false);
+    let is_remix_orig = result.as_ref().map(|r| r.remix_matched_original).unwrap_or(false);
     let needs_offset_align = result
         .as_ref()
         .map(|r| {
             r.sync_offset.abs() >= 1.5
                 || !r.has_real_timestamps
+                || r.remix_matched_original
                 || (duration > 30.0 && r.source_duration > 30.0 && (r.source_duration - duration).abs() >= 6.0)
         })
         .unwrap_or(false);
 
-    if needs_id || needs_offset_align || (auto_remix && !has_anchors) {
+    if needs_id || needs_offset_align || ((auto_remix || is_remix_orig) && !has_anchors) {
         let app_ai = app.clone();
         let state_ai = Arc::clone(&state);
         let vid_clone = video_id.clone();
         let vkind = parsed.version_kind.clone();
         tokio::spawn(async move {
-            // Stage 1: wait until WASAPI hears >= 3.0s of actual singing vocals (or max 10s fallback)
+            // Stage 1: wait until WASAPI hears >= 2.0s of actual singing vocals (or max 8s fallback)
             let mut vocal_ticks = 0u32;
-            for tick in 0..20u32 {
+            for tick in 0..16u32 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                     return;
@@ -485,7 +551,7 @@ async fn run_track_lyric_pipeline(
                 if dsp_s.vocal_active {
                     vocal_ticks += 1;
                 }
-                if vocal_ticks >= 6 && tick >= 8 {
+                if vocal_ticks >= 4 && tick >= 5 {
                     break;
                 }
             }
@@ -501,12 +567,12 @@ async fn run_track_lyric_pipeline(
             )
             .await;
 
-            // Stage 2: 12s later, run a second quick vocal probe to lock exact speed + offset across 2 points!
+            // Stage 2: 8s later, run a second quick vocal probe to lock exact speed + offset across 2 points!
             if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                 return;
             }
             if anchors_1.len() < 3 {
-                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                 if state_ai.generation_id.load(Ordering::SeqCst) != gen_id {
                     return;
                 }
@@ -557,11 +623,21 @@ fn spawn_mirror_video_resolver(
             return;
         }
 
-        // Apply SponsorBlock music_offtopic intro offset automatically for Chrome YouTube MVs!
-        if let Some(ref vid) = found_vid {
-            let sb_intro = state.provider.fetch_sponsorblock_intro(vid).await;
-            if sb_intro >= 1.5 && state.generation_id.load(Ordering::SeqCst) == gen_id {
-                state.remix_engine.lock().unwrap().apply_sponsorblock_intro(sb_intro);
+        // Only apply SponsorBlock MV intro offset when the user's playing video ACTUALLY has
+        // extra duration over the studio LRC (or exact video_id was known), so searching for an
+        // Official MV in Video Mode never falsely shifts a studio/lyric track!
+        let should_check_sb = !video_id.trim().is_empty() || {
+            let lg = state.current_lyrics.lock().unwrap();
+            lg.as_ref()
+                .map(|l| l.track_duration > l.source_duration + 3.0 && l.source_duration > 30.0)
+                .unwrap_or(false)
+        };
+        if should_check_sb {
+            if let Some(ref vid) = found_vid {
+                let sb_intro = state.provider.fetch_sponsorblock_intro(vid).await;
+                if sb_intro >= 1.5 && state.generation_id.load(Ordering::SeqCst) == gen_id {
+                    state.remix_engine.lock().unwrap().apply_sponsorblock_intro(sb_intro);
+                }
             }
         }
 
@@ -802,7 +878,8 @@ fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> BootstrapState {
         cfg.start_with_windows = win_native::is_start_with_windows();
     }
     let playlists = state.playlists.lock().unwrap().clone();
-    let audio = win_native::get_audio_state();
+    let app_id = state.last_music_app_id.lock().unwrap().clone();
+    let audio = win_native::get_audio_state(&app_id);
     *state.current_device_id.lock().unwrap() = audio.default_device_id.clone();
     let batteries = win_native::query_bluetooth_batteries();
     let caps = EngineCapabilities {
@@ -826,6 +903,7 @@ fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> BootstrapState {
         mandatory_update: state.mandatory_update.lock().unwrap().clone(),
         ghost_mode: state.ghost_mode.load(Ordering::Relaxed),
         debug_hud: state.debug_hud.load(Ordering::Relaxed),
+        window_maximized: state.window_maximized.load(Ordering::Relaxed),
     }
 }
 
@@ -975,11 +1053,27 @@ fn window_minimize(win: WebviewWindow, state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-fn window_toggle_maximize(win: WebviewWindow) -> bool {
-    if win.is_maximized().unwrap_or(false) {
+fn window_toggle_maximize(win: WebviewWindow, state: State<'_, Arc<AppState>>) -> bool {
+    state.window_minimized.store(false, Ordering::Relaxed);
+    state.window_visible.store(true, Ordering::Relaxed);
+    state.hidden_by_fullscreen.store(false, Ordering::Relaxed);
+    state.sync_dirty.store(true, Ordering::Release);
+
+    #[cfg(windows)]
+    let zoomed = win
+        .hwnd()
+        .map(|h| win_native::is_window_zoomed(h.0 as isize))
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let zoomed = false;
+
+    if win.is_maximized().unwrap_or(false) || zoomed {
         let _ = win.unmaximize();
+        sync_maximized_window_state(&win, &state, Some(false));
         false
     } else {
+        // Drop always-on-top BEFORE maximizing so Windows never pins the full-screen window above Alt+Tab targets
+        sync_maximized_window_state(&win, &state, Some(true));
         let _ = win.maximize();
         true
     }
@@ -1002,7 +1096,10 @@ fn window_close_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
 #[tauri::command]
 fn window_save_geometry(win: WebviewWindow, state: State<'_, Arc<AppState>>) {
     let mut cfg = state.config.lock().unwrap();
-    if cfg.dock_mode != "off" || win.is_maximized().unwrap_or(false) {
+    if cfg.dock_mode != "off"
+        || win.is_minimized().unwrap_or(false)
+        || is_window_effectively_maximized(&win)
+    {
         return;
     }
     if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
@@ -1110,11 +1207,12 @@ fn set_device_offset(
 
 #[tauri::command]
 fn set_manual_tempo(state: State<'_, Arc<AppState>>, tempo: f64) -> f64 {
-    let clamped = tempo.clamp(0.72, 1.40);
+    let clamped = (tempo.clamp(0.50, 2.00) * 1000.0).round() / 1000.0;
     state.remix_engine.lock().unwrap().set_manual_tempo(clamped);
+    state.sync_dirty.store(true, Ordering::Release);
     if let Some(tr) = state.current_track.lock().unwrap().as_ref() {
         let mut cfg = state.config.lock().unwrap();
-        if (clamped - 1.0).abs() < 0.005 {
+        if (clamped - 1.0).abs() < 0.0005 {
             cfg.track_tempos.remove(&tr.track_key);
         } else {
             cfg.track_tempos.insert(tr.track_key.clone(), clamped);
@@ -1692,10 +1790,23 @@ async fn ensure_mirror_video(
 
 #[tauri::command]
 fn get_audio_and_battery(state: State<'_, Arc<AppState>>) -> (AudioStateSnapshot, Vec<BtBatteryInfo>) {
-    let audio = win_native::get_audio_state();
+    let app_id = state.last_music_app_id.lock().unwrap().clone();
+    let audio = win_native::get_audio_state(&app_id);
     *state.current_device_id.lock().unwrap() = audio.default_device_id.clone();
     let bat = win_native::query_bluetooth_batteries();
     (audio, bat)
+}
+
+#[tauri::command]
+fn set_music_volume(state: State<'_, Arc<AppState>>, percent: u32) -> Result<String, String> {
+    let app_id = state.last_music_app_id.lock().unwrap().clone();
+    win_native::set_music_volume(&app_id, percent)
+}
+
+#[tauri::command]
+fn set_music_mute(state: State<'_, Arc<AppState>>, muted: bool) -> Result<String, String> {
+    let app_id = state.last_music_app_id.lock().unwrap().clone();
+    win_native::set_music_mute(&app_id, muted)
 }
 
 #[tauri::command]
@@ -1945,6 +2056,7 @@ fn main() {
         current_translation: Arc::new(Mutex::new(None)),
         current_track: Arc::new(Mutex::new(None)),
         current_device_id: Arc::new(Mutex::new("default".to_string())),
+        last_music_app_id: Arc::new(Mutex::new(String::new())),
         generation_id: Arc::new(AtomicU64::new(0)),
         wasapi_active: Arc::new(AtomicBool::new(false)),
         hotkeys_enabled: Arc::new(AtomicBool::new(cfg.enable_global_hotkeys)),
@@ -1952,6 +2064,7 @@ fn main() {
         debug_hud: Arc::new(AtomicBool::new(false)),
         window_visible: Arc::new(AtomicBool::new(true)),
         window_minimized: Arc::new(AtomicBool::new(false)),
+        window_maximized: Arc::new(AtomicBool::new(false)),
         hidden_by_fullscreen: Arc::new(AtomicBool::new(false)),
         saved_normal_rect: Arc::new(Mutex::new(None)),
         pending_update_path: Arc::new(Mutex::new(None)),
@@ -1978,6 +2091,40 @@ fn main() {
 
     tauri::Builder::default()
         .manage(state)
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::Resized(size) => {
+                    let st = window.state::<Arc<AppState>>();
+                    if size.width == 0 || size.height == 0 {
+                        st.window_minimized.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        if win.is_minimized().unwrap_or(false) {
+                            st.window_minimized.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        // Immediately wake sync loop when unminimized, restored, or resized!
+                        st.window_minimized.store(false, Ordering::Relaxed);
+                        st.window_visible.store(true, Ordering::Relaxed);
+                        st.hidden_by_fullscreen.store(false, Ordering::Relaxed);
+                        st.sync_dirty.store(true, Ordering::Release);
+                        sync_maximized_window_state(&win, &st, None);
+                    }
+                }
+                tauri::WindowEvent::Focused(true) => {
+                    let st = window.state::<Arc<AppState>>();
+                    st.window_minimized.store(false, Ordering::Relaxed);
+                    st.window_visible.store(true, Ordering::Relaxed);
+                    st.hidden_by_fullscreen.store(false, Ordering::Relaxed);
+                    st.sync_dirty.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             update_config,
@@ -2004,6 +2151,8 @@ fn main() {
             reidentify_from_audio,
             ensure_mirror_video,
             get_audio_and_battery,
+            set_music_volume,
+            set_music_mute,
             set_master_volume,
             set_master_mute,
             set_default_audio_device,
@@ -2150,6 +2299,9 @@ fn main() {
 
                     while let Some(snap) = media_snap_rx.recv().await {
                         *st.media_snap.lock().unwrap() = snap.clone();
+                        if !snap.app_id.trim().is_empty() {
+                            *st.last_music_app_id.lock().unwrap() = snap.app_id.clone();
+                        }
 
                         // If internal video/playlist player is actively playing, ignore external GSMTC
                         if st.internal_player.lock().unwrap().active {
@@ -2255,6 +2407,22 @@ fn main() {
                                 };
                                 *st_d.current_track.lock().unwrap() = Some(payload.clone());
                                 let _ = app_d.emit("track-changed", &payload);
+
+                                // Immediately refresh per-app music volume chip for the newly detected media app
+                                {
+                                    let st_a = Arc::clone(&st_d);
+                                    let app_a = app_d.clone();
+                                    let aid = st_a.last_music_app_id.lock().unwrap().clone();
+                                    tokio::spawn(async move {
+                                        if let Ok((audio, batteries)) = tokio::task::spawn_blocking(move || {
+                                            (win_native::get_audio_state(&aid), win_native::query_bluetooth_batteries())
+                                        })
+                                        .await
+                                        {
+                                            let _ = app_a.emit("audio-battery-updated", (&audio, &batteries));
+                                        }
+                                    });
+                                }
 
                                 run_track_lyric_pipeline(
                                     app_d,
@@ -2388,6 +2556,15 @@ fn main() {
                             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                             continue;
                         }
+                        // Self-heal minimized flag directly against live Win32 state so lyrics NEVER stay frozen after restore!
+                        if st.window_minimized.load(Ordering::Relaxed) {
+                            if let Some(w) = app_h.get_webview_window("main") {
+                                if !w.is_minimized().unwrap_or(true) && w.is_visible().unwrap_or(false) {
+                                    st.window_minimized.store(false, Ordering::Relaxed);
+                                    st.sync_dirty.store(true, Ordering::Release);
+                                }
+                            }
+                        }
                         let visible = st.window_visible.load(Ordering::Relaxed)
                             && !st.window_minimized.load(Ordering::Relaxed)
                             && !st.hidden_by_fullscreen.load(Ordering::Relaxed);
@@ -2442,7 +2619,7 @@ fn main() {
                             .store(is_playing && visible && want_wasapi, Ordering::Relaxed);
 
                         if !visible {
-                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                             continue;
                         }
 
@@ -2560,7 +2737,10 @@ fn main() {
                             st.window_minimized.store(min_now, Ordering::Relaxed);
 
                             #[cfg(windows)]
-                            if auto_hide && !st.update_required.load(Ordering::Relaxed) {
+                            if auto_hide
+                                && !st.update_required.load(Ordering::Relaxed)
+                                && !st.window_maximized.load(Ordering::Relaxed)
+                            {
                                 if let Ok(hwnd) = w.hwnd() {
                                     let other_fs = win_native::is_other_app_fullscreen(hwnd.0 as isize);
                                     let was_hidden = st.hidden_by_fullscreen.load(Ordering::Relaxed);
@@ -2589,8 +2769,9 @@ fn main() {
                         // Refresh active audio output device & Bluetooth battery every ~6.6s on a dedicated blocking thread
                         // (keeps Windows COM & SetupAPI completely isolated from Tokio async workers and Tauri STA!)
                         if ticks % 3 == 0 && st.window_visible.load(Ordering::Relaxed) {
-                            if let Ok((audio, batteries)) = tokio::task::spawn_blocking(|| {
-                                (win_native::get_audio_state(), win_native::query_bluetooth_batteries())
+                            let aid = st.last_music_app_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if let Ok((audio, batteries)) = tokio::task::spawn_blocking(move || {
+                                (win_native::get_audio_state(&aid), win_native::query_bluetooth_batteries())
                             })
                             .await
                             {
@@ -2926,6 +3107,42 @@ mod tests {
         let silent_audio = AudioDspSnapshot::default();
         let mapped = eng.map_position(46.0, &silent_audio, false);
         assert!((mapped.lrc_time - 74.8).abs() < 0.15, "At 0:46 YT, LRC should align to 74.83s (失った希望を)");
+
+        // 6. SponsorBlock MV intro MUST NOT shift a studio-length track (track_dur == lrc_dur)!
+        let studio_lines = vec![
+            LyricLine { time: 10.0, text: "Line 1".into(), words: None },
+            LyricLine { time: 28.0, text: "Line 2".into(), words: None },
+        ];
+        let mut eng_studio = RemixSyncEngine::new();
+        eng_studio.configure_track("original", None, None, 210.0, 210.0, 0.0, &studio_lines);
+        eng_studio.apply_sponsorblock_intro(14.0);
+        let beat_only = AudioDspSnapshot {
+            audio_active: true,
+            vocal_active: false,
+            beat_only_break: true,
+            loopback_running: true,
+            ..Default::default()
+        };
+        let mapped_studio = eng_studio.map_position(28.1, &beat_only, true);
+        assert!(!mapped_studio.break_hold, "Studio-matched original song must NOT freeze on mid-song Break Hold");
+        assert!((mapped_studio.lrc_time - 28.1).abs() < 0.05, "SponsorBlock must not shift studio-length track");
+
+        // 7. Remix without explicit speed tag must NOT wildly stretch to 1.25x from cut-verse duration ratio!
+        let mut eng_rmx = RemixSyncEngine::new();
+        eng_rmx.configure_track("remix", None, None, 215.6, 349.9, 0.0, &studio_lines);
+        assert!((eng_rmx.tempo_scale() - 1.0).abs() < 0.01, "Cut-verse remix should start cleanly at 1.00x");
+
+        // 8. Fine decimal manual tempo (e.g. 0.75x / 1.125x) must work immediately even on original tracks!
+        let mut eng_manual = RemixSyncEngine::new();
+        eng_manual.configure_track("original", None, None, 210.0, 210.0, 0.0, &studio_lines);
+        eng_manual.set_manual_tempo(0.75);
+        let mapped_75 = eng_manual.map_position(40.0, &silent_audio, false);
+        assert!((mapped_75.lrc_time - 30.0).abs() < 0.01, "0.75x manual tempo on original track must scale LRC time");
+        assert_eq!(mapped_75.mode_badge, "Tempo 0.75x");
+        eng_manual.set_manual_tempo(1.125);
+        let mapped_1125 = eng_manual.map_position(40.0, &silent_audio, false);
+        assert!((mapped_1125.lrc_time - 45.0).abs() < 0.01);
+        assert_eq!(mapped_1125.mode_badge, "Tempo 1.125x");
     }
 }
 

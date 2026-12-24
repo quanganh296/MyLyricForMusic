@@ -343,6 +343,7 @@ pub struct RemixMappedTime {
 pub struct RemixSyncEngine {
     version_kind: String, // "original" | "remix" | "speed_up" | "slowed"
     tempo_scale: f64,
+    manual_tempo_active: bool,
     intro_offset: f64,
     dynamic_break_offset: f64,
     track_duration: f64,
@@ -350,6 +351,7 @@ pub struct RemixSyncEngine {
     breaks: Vec<InstrumentalBreak>,
     active_hold_idx: Option<usize>,
     hold_started_media_pos: f64,
+    last_media_pos: Option<f64>,
     released_breaks: std::collections::HashSet<usize>,
     enabled: bool,
 }
@@ -365,6 +367,7 @@ impl RemixSyncEngine {
         Self {
             version_kind: "original".to_string(),
             tempo_scale: 1.0,
+            manual_tempo_active: false,
             intro_offset: 0.0,
             dynamic_break_offset: 0.0,
             track_duration: 0.0,
@@ -372,6 +375,7 @@ impl RemixSyncEngine {
             breaks: Vec::new(),
             active_hold_idx: None,
             hold_started_media_pos: 0.0,
+            last_media_pos: None,
             released_breaks: std::collections::HashSet::new(),
             enabled: true,
         }
@@ -379,7 +383,7 @@ impl RemixSyncEngine {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
+        if !enabled && !self.manual_tempo_active {
             self.tempo_scale = 1.0;
             self.dynamic_break_offset = 0.0;
             self.active_hold_idx = None;
@@ -390,11 +394,13 @@ impl RemixSyncEngine {
         if sb_intro_sec < 1.5 || self.intro_offset.abs() >= 1.5 || self.dynamic_break_offset.abs() >= 1.5 {
             return;
         }
-        let max_shift = if self.track_duration > self.lrc_duration + 1.0 && self.lrc_duration > 30.0 {
-            (self.track_duration - self.lrc_duration + 2.5).min(45.0)
-        } else {
-            18.0
-        };
+        // CRITICAL: Only apply SponsorBlock MV intro shift when the playing track ACTUALLY has
+        // extra duration over the studio LRC (> 3.0s). Never apply an MV's cinematic intro shift
+        // onto a studio/lyric video whose duration already matches the LRC!
+        if !(self.track_duration > self.lrc_duration + 3.0 && self.lrc_duration > 30.0) {
+            return;
+        }
+        let max_shift = (self.track_duration - self.lrc_duration + 1.5).min(45.0);
         let shift = sb_intro_sec.min(max_shift);
         self.intro_offset = -shift;
         self.released_breaks.insert(0);
@@ -421,20 +427,24 @@ impl RemixSyncEngine {
         };
         self.intro_offset = intro_offset;
         self.dynamic_break_offset = 0.0;
+        self.manual_tempo_active = false;
         self.track_duration = track_duration;
         self.lrc_duration = lrc_duration;
         self.active_hold_idx = None;
         self.hold_started_media_pos = 0.0;
+        self.last_media_pos = None;
         self.released_breaks.clear();
-        self.breaks = detect_instrumental_breaks(lines, 6.0);
+        self.breaks = detect_instrumental_breaks(lines, 7.5);
 
-        if !self.enabled {
-            self.tempo_scale = 1.0;
+        if let Some(st) = saved_tempo {
+            let clamped = (st.clamp(0.50, 2.00) * 1000.0).round() / 1000.0;
+            self.tempo_scale = clamped;
+            self.manual_tempo_active = (clamped - 1.0).abs() >= 0.0005;
             return;
         }
 
-        if let Some(st) = saved_tempo {
-            self.tempo_scale = st.clamp(0.75, 1.38);
+        if !self.enabled {
+            self.tempo_scale = 1.0;
             return;
         }
 
@@ -447,30 +457,55 @@ impl RemixSyncEngine {
         }
 
         if let Some(et) = explicit_tempo {
-            self.tempo_scale = et.clamp(0.75, 1.38);
+            self.tempo_scale = (et.clamp(0.50, 2.00) * 1000.0).round() / 1000.0;
             return;
         }
 
-        // Estimate scale from duration ratio when durations are trustworthy
-        if track_duration > 40.0 && lrc_duration > 40.0 {
-            let ratio = lrc_duration / track_duration;
-            if (0.78..=1.32).contains(&ratio) {
-                self.tempo_scale = ratio;
-                return;
+        // Only speed_up / slowed versions uniformly pitch-stretch the whole song;
+        // EDM/House/Future-Bass remixes typically cut/add instrumental drops while keeping vocal
+        // singing speed close to 1.00x — never wildly distort remix tempo to 1.25x from raw duration!
+        match self.version_kind.as_str() {
+            "speed_up" => {
+                if track_duration > 40.0 && lrc_duration > 40.0 {
+                    let ratio = lrc_duration / track_duration;
+                    if (1.04..=1.35).contains(&ratio) {
+                        self.tempo_scale = ratio;
+                        return;
+                    }
+                }
+                self.tempo_scale = 1.15;
+            }
+            "slowed" => {
+                if track_duration > 40.0 && lrc_duration > 40.0 {
+                    let ratio = lrc_duration / track_duration;
+                    if (0.74..=0.96).contains(&ratio) {
+                        self.tempo_scale = ratio;
+                        return;
+                    }
+                }
+                self.tempo_scale = 0.86;
+            }
+            "remix" => {
+                // Start cleanly at 1.00x (or gentle ratio within ±8%) until Whisper/caption vocal anchors confirm exact tempo
+                if track_duration > 40.0 && lrc_duration > 40.0 {
+                    let ratio = lrc_duration / track_duration;
+                    if (0.95..=1.08).contains(&ratio) {
+                        self.tempo_scale = ratio;
+                        return;
+                    }
+                }
+                self.tempo_scale = 1.0;
+            }
+            _ => {
+                self.tempo_scale = 1.0;
             }
         }
-
-        // Sensible defaults per remix type
-        self.tempo_scale = match self.version_kind.as_str() {
-            "speed_up" => 1.18,
-            "slowed" => 0.86,
-            "remix" => 1.06,
-            _ => 1.0,
-        };
     }
 
     pub fn set_manual_tempo(&mut self, tempo: f64) {
-        self.tempo_scale = tempo.clamp(0.72, 1.40);
+        let clamped = (tempo.clamp(0.50, 2.00) * 1000.0).round() / 1000.0;
+        self.tempo_scale = clamped;
+        self.manual_tempo_active = (clamped - 1.0).abs() >= 0.0005;
     }
 
     pub fn tempo_scale(&self) -> f64 {
@@ -519,7 +554,7 @@ impl RemixSyncEngine {
                 }
             }
         }
-        if !slopes.is_empty() {
+        if !slopes.is_empty() && !self.manual_tempo_active {
             slopes.sort_by(f64::total_cmp);
             let med_slope = slopes[slopes.len() / 2].clamp(0.75, 1.38);
             let span_sec = anchors
@@ -572,7 +607,20 @@ impl RemixSyncEngine {
         audio: &AudioDspSnapshot,
         enable_beat_hold: bool,
     ) -> RemixMappedTime {
-        let base_lrc = if self.enabled && self.version_kind != "original" {
+        // Detect user seeks (forward or backward > 3.5s) and release any stuck Break Hold immediately!
+        if let Some(prev_pos) = self.last_media_pos {
+            let jump = media_pos - prev_pos;
+            if jump.abs() > 3.5 {
+                self.active_hold_idx = None;
+                if jump < -3.5 {
+                    self.released_breaks.clear();
+                    self.dynamic_break_offset = 0.0;
+                }
+            }
+        }
+        self.last_media_pos = Some(media_pos);
+
+        let base_lrc = if self.manual_tempo_active || (self.enabled && self.version_kind != "original") {
             ((media_pos + self.intro_offset + self.dynamic_break_offset) * self.tempo_scale).max(0.0)
         } else {
             (media_pos + self.intro_offset + self.dynamic_break_offset).max(0.0)
@@ -590,18 +638,17 @@ impl RemixSyncEngine {
                         if self.track_duration > self.lrc_duration + 3.0 && self.lrc_duration > 30.0 {
                             (self.track_duration - self.lrc_duration).clamp(2.5, 11.0) + 1.0
                         } else {
-                            6.5
+                            5.0
                         }
                     } else {
-                        10.0
+                        6.5
                     };
                     if audio.vocal_active
+                        || audio.vocal_ratio > 0.32
                         || held_dur >= max_hold
                         || media_pos < self.hold_started_media_pos - 1.5
                     {
                         // Vocals entered (or max safety hold reached): release & align smoothly!
-                        // Only apply permanent break offset on Remix or extra-intro MV tracks so
-                        // studio-synced original tracks never permanently drift behind after a quiet break!
                         let allow_shift = self.version_kind != "original"
                             || (brk.after_line_idx.is_none()
                                 && self.track_duration > self.lrc_duration + 3.5
@@ -620,38 +667,55 @@ impl RemixSyncEngine {
                     self.active_hold_idx = None;
                 }
             } else if audio.beat_only_break {
-                // Only engage Break Hold when truly needed:
-                // - Line 0 intro: ONLY if MV has extra intro duration (>3.5s) or Remix or heavy DJ bass intro
-                //   (never falsely hold soft acoustic/ballad intros on regular tracks!).
-                // - Inter-verse/pre-rap break: ONLY during clear beat-only passages (low vocal_ratio).
+                // Studio-matched original tracks (|track_duration - lrc_duration| <= 4.5s) ALREADY have
+                // millisecond-accurate LRC timestamps — never freeze them mid-song on bass-heavy drops!
+                let is_studio_matched_original = self.version_kind == "original"
+                    && self.track_duration > 30.0
+                    && self.lrc_duration > 30.0
+                    && (self.track_duration - self.lrc_duration).abs() <= 4.5;
                 let is_mv_extra_intro = self.track_duration > self.lrc_duration + 3.5
                     && self.lrc_duration > 30.0
                     && self.intro_offset.abs() < 1.5;
-                let is_heavy_beat = audio.bass_rms > 0.022 && audio.bass_rms > audio.vocal_rms * 1.3;
-                for brk in &self.breaks {
-                    if self.released_breaks.contains(&brk.next_line_idx) {
-                        continue;
-                    }
-                    let allow_this_break = if brk.after_line_idx.is_none() {
-                        is_mv_extra_intro || self.version_kind != "original" || is_heavy_beat
-                    } else {
-                        audio.vocal_ratio < 0.34
-                    };
-                    if !allow_this_break {
-                        continue;
-                    }
-                    if base_lrc >= brk.end_time - 0.25 && base_lrc <= brk.end_time + 1.5 {
-                        self.active_hold_idx = Some(brk.next_line_idx);
-                        self.hold_started_media_pos = media_pos;
-                        break_hold = true;
-                        final_lrc = (brk.end_time - 0.15).max(0.0);
-                        break;
+                if !is_studio_matched_original {
+                    for brk in &self.breaks {
+                        if self.released_breaks.contains(&brk.next_line_idx) {
+                            continue;
+                        }
+                        let allow_this_break = if brk.after_line_idx.is_none() {
+                            is_mv_extra_intro || self.version_kind != "original"
+                        } else {
+                            audio.vocal_ratio < 0.30
+                        };
+                        if !allow_this_break {
+                            continue;
+                        }
+                        if base_lrc >= brk.end_time - 0.25 && base_lrc <= brk.end_time + 1.5 {
+                            self.active_hold_idx = Some(brk.next_line_idx);
+                            self.hold_started_media_pos = media_pos;
+                            break_hold = true;
+                            final_lrc = (brk.end_time - 0.15).max(0.0);
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        let mode_badge = if self.version_kind == "original" {
+        let fmt_tempo = |t: f64| -> String {
+            let r3 = (t * 1000.0).round() / 1000.0;
+            let s = format!("{r3:.3}");
+            let trimmed = s.trim_end_matches('0');
+            let frac_len = trimmed.split('.').nth(1).map(|d| d.len()).unwrap_or(0);
+            if frac_len <= 2 {
+                format!("{r3:.2}x")
+            } else {
+                format!("{trimmed}x")
+            }
+        };
+
+        let mode_badge = if self.manual_tempo_active && self.version_kind == "original" {
+            format!("Tempo {}", fmt_tempo(self.tempo_scale))
+        } else if self.version_kind == "original" {
             if break_hold {
                 "Break Hold".to_string()
             } else {
@@ -663,7 +727,7 @@ impl RemixSyncEngine {
                 "slowed" => "Slowed",
                 _ => "Remix",
             };
-            format!("{tag} {:.2}x", self.tempo_scale)
+            format!("{tag} {}", fmt_tempo(self.tempo_scale))
         };
 
         RemixMappedTime {

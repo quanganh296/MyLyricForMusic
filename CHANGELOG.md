@@ -1,5 +1,21 @@
 # Lịch sử cập nhật LyricOverlay (trước đây là LyricNow)
 
+## v1.0.7
+- **Cỡ chữ tự động co giãn theo kích thước cửa sổ (Responsive Typography):**
+  - Tự động tính toán và co giãn mượt cỡ chữ lời chính, câu dịch/phiên âm, khoảng cách dòng (`--step-y`), tiêu đề bài hát và thông báo nhạc đệm theo kích thước thực tế của khung lời (`ResizeObserver`) — vừa vặn gọn gàng khi thu nhỏ (`~300px`) và lớn rõ, cân đối khi phóng to tối đa.
+  - Nút **`-` / `+`** và thanh chỉnh cỡ chữ trong Cài đặt hoạt động như hệ số phóng to/thu nhỏ tương đối theo kích thước cửa sổ; khung Video tự cân bằng tỉ lệ khi mở rộng và tự xếp dọc gọn khi thu hẹp (`≤ 560px`).
+- **Cho phép `Alt + Tab` mở cửa sổ khác đè lên khi phóng to tối đa:**
+  - Khi phóng to toàn màn hình (nút Phóng to, `F11`, `Win + ↑`, nháy đúp thanh trên hoặc Aero Snap), tự động tắt `always-on-top` (`HWND_NOTOPMOST`), tắt chặn Aero Peek và bỏ bo góc viền để `Alt + Tab` hoặc bấm ứng dụng khác trên Taskbar đưa cửa sổ đó đè lên bình thường; khi thu về cửa sổ nổi hoặc Pill tự động khôi phục nổi trên cùng (`HWND_TOPMOST`).
+- **Sửa lỗi đứng lời khi thu nhỏ & tăng độ bám nhịp bài hát thời gian thực:**
+  - Loại trừ hoàn toàn phiên media WebView2 nội bộ của chính `LyricOverlay` khỏi Windows GSMTC (ngăn video MV nhúng trong chế độ Video tự cướp luồng đồng bộ hoặc làm đứng lời khi thu nhỏ), đồng thời đánh thức vòng đồng bộ tức thì khi khôi phục/đổi kích thước cửa sổ và tự đồng bộ lại vị trí tua (`seekTo`) cho video nhúng.
+  - Sửa lỗi bù intro MV SponsorBlock kéo lệch bài khớp thời lượng ở chế độ Video, tắt `Break Hold` giữ cứng nhầm giữa bài bản gốc chuẩn thời lượng, tự xả giữ khi tua, giữ tốc độ chuẩn `1.00x` cho bản Remix cắt đoạn (chờ Whisper khóa nhịp nhanh hơn) và tăng tần số kiểm chuẩn GSMTC (`800ms`, bám tức thì `150ms`).
+- **Nâng cấp độ chính xác tìm kiếm lời đa ngôn ngữ:**
+  - Tự tách bỏ tiền tố ngoặc tên anime/phim/chủ đề ở đầu tiêu đề (VD `(君の名は / Kimi no Na wa)`), lọc sạch ký tự nốt nhạc & emoji (`♪`, `♫`...), hỗ trợ đảo thứ tự tên nghệ sĩ Nhật/Hàn/Trung (`Kamishiraishi Mone` ↔ `Mone Kamishiraishi`), siết lọc chống nhận nhầm video meme lệch thời lượng và bổ sung cầu nối **Apple iTunes Japan (`country=JP`)** tự quy đổi Romaji sang tên chuẩn Nhật (VD `Nandemonaiya` → `なんでもないや — 上白石萌音`).
+- **Tốc độ nhịp thủ công hỗ trợ số thập phân chính xác (`0.50x – 2.00x`):**
+  - Thêm ô nhập số thập phân trực tiếp (hỗ trợ tối đa 3 chữ số như `0.75`, `.75`, `0,75`, `1.125`, mũi tên `↑`/`↓` chỉnh `±0.01`, nút đặt lại `1.00x`) đi kèm thanh kéo mịn `0.01`, áp dụng tức thì cho cả bài bản gốc lẫn bài Remix và tự lưu theo từng bài.
+- **Điều khiển riêng âm lượng của nhạc (không giảm âm lượng tổng của máy):**
+  - Chuyển thanh âm lượng và nút tắt tiếng sang điều chỉnh riêng phiên âm thanh của ứng dụng đang phát nhạc (`Chrome`, `Spotify`, `Edge`, `Firefox`, `VLC`...) qua Windows Core Audio (`IAudioSessionManager2` / `ISimpleAudioVolume`) hoặc trực tiếp trình phát Video nội bộ, giữ nguyên 100% âm lượng máy, Discord và game; hỗ trợ lăn chuột trực tiếp lên chip loa góc dưới phải để tăng/giảm nhanh `±5%`.
+
 ## v1.0.6
 - **Nâng cấp mạnh mẽ động cơ tự tìm lời & tìm kiếm song ngữ (4 nguồn song song):**
   - Chạy đồng thời **ZingMP3 + LRCLIB + NetEase + KuGou** (`tokio::join!`) kết hợp chấm điểm 2 giả thuyết (`Tên bài - Ca sĩ` ↔ `Ca sĩ - Tên bài`), không phạt tên kênh YouTube upload lời (`7clouds`, kênh Vietsub/Lyrics...) và không loại nhầm lời Nhật/Hàn/Anh khi tiêu đề có chữ tiếng Việt (`[Vietsub + Lời dịch]`).

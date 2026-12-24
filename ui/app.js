@@ -18,6 +18,7 @@ const state = {
   translation: null,
   ghostMode: false,
   debugHud: false,
+  windowMaximized: false,
   isPlaying: false,
   position: 0,
   lrcTime: 0,
@@ -35,9 +36,12 @@ const state = {
   mandatoryUpdateActive: false,
   hlsInstance: null,
   internalVideoActive: false,
+  internalVolume: 100,
+  internalMuted: false,
   mirrorVideoActive: false,
   mirrorEmbedActive: false,
   mirrorEmbedLastSync: 0,
+  mirrorEmbedLastPos: 0,
   mirrorVideoTrackKey: "",
 };
 
@@ -82,17 +86,93 @@ function applyI18n() {
   });
 }
 
+function computeResponsiveFontMetrics({ stageW, stageH, baseFont, hasSub, hasRom, lineMode, isPill }) {
+  const userScale = Math.max(0.6, Math.min(2.0, (baseFont || 21) / 21));
+
+  if (isPill) {
+    const pillFont = Math.max(13, Math.min(21, Math.round(16 * userScale)));
+    return { fontSize: pillFont, stepY: Math.round(pillFont * 2.4) };
+  }
+
+  const w = Math.max(180, stageW || window.innerWidth || 640);
+  const h = Math.max(52, stageH || Math.max(80, (window.innerHeight || 280) - 106));
+
+  // Smooth proportional scaling across all window sizes:
+  // compact (~300px) -> ~16-18px | default (~650px) -> ~20-21px | maximized (1920px) -> ~46-60px
+  const fromW = 9 + w * 0.036;
+  const fromH = 13.5 + h * 0.044;
+  let autoBase = Math.min(fromW, fromH);
+
+  if (lineMode === 0) autoBase *= 1.10;
+  else if (lineMode === 1) autoBase *= 1.04;
+
+  if (hasSub) {
+    autoBase *= hasRom ? 0.85 : 0.90;
+  }
+
+  const scaled = autoBase * userScale;
+  const maxByW = Math.max(14, w / 8.5);
+  const maxByH = Math.max(13, h / (hasSub ? (hasRom ? 5.2 : 4.2) : (lineMode === 0 ? 2.0 : 2.8)));
+  const fontSize = Math.round(Math.max(12, Math.min(84, maxByW, maxByH, scaled)) * 10) / 10;
+
+  let stepY;
+  if (hasSub) {
+    const mult = hasRom ? 4.9 : 4.45;
+    const minClear = fontSize * (hasRom ? 3.8 : 3.25);
+    stepY = Math.round(Math.max(minClear, Math.min(fontSize * mult, h * 0.39)));
+  } else {
+    const rawStep = fontSize * 2.55;
+    stepY = Math.round(Math.max(fontSize * 1.9, Math.min(rawStep, h * 0.34)));
+  }
+
+  return { fontSize, stepY };
+}
+
+function updateResponsiveTypography() {
+  const cfg = state.config;
+  if (!cfg) return;
+  const stage = $("lyric-stage");
+  const root = document.documentElement;
+  const isPill = cfg.dock_mode === "top" || cfg.dock_mode === "bottom";
+  const b = state.translation;
+  const hasRom = Boolean(
+    b && cfg.enable_romanization && (b.romanizations || []).some((s) => s && s.trim().length > 0)
+  );
+  const hasTrans = Boolean(
+    b && cfg.enable_translation && (b.translations || []).some((s) => s && s.trim().length > 0)
+  );
+  const hasSub = hasRom || hasTrans;
+
+  const { fontSize, stepY } = computeResponsiveFontMetrics({
+    stageW: stage?.clientWidth || 0,
+    stageH: stage?.clientHeight || 0,
+    baseFont: cfg.font_size || 21,
+    hasSub,
+    hasRom,
+    lineMode: cfg.line_mode ?? 2,
+    isPill,
+  });
+
+  root.style.setProperty("--font-size", `${fontSize}px`);
+  root.style.setProperty("--step-y", `${stepY}px`);
+}
+
+function applyMaximizedUI(isMax) {
+  state.windowMaximized = !!isMax;
+  $("app-shell")?.classList.toggle("maximized", state.windowMaximized);
+  $("icon-win-max")?.classList.toggle("hidden", state.windowMaximized);
+  $("icon-win-restore")?.classList.toggle("hidden", !state.windowMaximized);
+  requestAnimationFrame(updateResponsiveTypography);
+}
+
 function applyVisualConfig() {
   const cfg = state.config;
   if (!cfg) return;
   const root = document.documentElement;
   root.style.setProperty("--font-family", `"${cfg.font_family || "Segoe UI"}", system-ui, sans-serif`);
-  root.style.setProperty("--font-size", `${cfg.font_size || 21}px`);
   root.style.setProperty("--color-highlight", cfg.color_highlight || "#eef2f7");
   root.style.setProperty("--color-accent", cfg.color_accent || "#7dd3fc");
   root.style.setProperty("--bg-alpha", String(Math.max(0.25, Math.min(0.95, cfg.bg_opacity ?? 0.84))));
-  const stepY = Math.round((cfg.font_size || 21) * 2.55);
-  root.style.setProperty("--step-y", `${stepY}px`);
 
   const shell = $("app-shell");
   shell.classList.toggle("always-top-bar", !!cfg.always_show_controls);
@@ -119,8 +199,10 @@ function applyVisualConfig() {
   $("mb-trans").textContent = cfg.enable_translation ? "ON" : "OFF";
   $("mb-rom").textContent = cfg.enable_romanization ? "ON" : "OFF";
 
-  // Refresh translation / romanization text visibility & active Karaoke mode immediately!
+  // Refresh translation / romanization text visibility, responsive typography & active Karaoke mode immediately!
   refreshTranslationBindings();
+  updateResponsiveTypography();
+  requestAnimationFrame(updateResponsiveTypography);
   updateKaraokeVisual(state.activeLineIdx, state.lineProgress, state.wordIdx, state.lrcTime);
 }
 
@@ -185,6 +267,7 @@ function refreshTranslationBindings() {
   for (const [idx, el] of renderedLineEls.entries()) {
     applyLineExtras(idx, el);
   }
+  updateResponsiveTypography();
 }
 
 function splitKaraokeTokens(text) {
@@ -418,14 +501,9 @@ function updateLyricWindow(newIdx, breakHold) {
 // Track Meta, Title Marquee & Playlist Pill
 // ============================================================================
 
-function updateTrackHeader() {
+function updateTitleMarquee() {
   const titleEl = $("track-title");
-  if (!state.track) {
-    titleEl.textContent = "LyricOverlay";
-    titleEl.classList.remove("scrolling");
-    return;
-  }
-  titleEl.textContent = state.track.display_title || state.track.raw_title || "LyricOverlay";
+  if (!titleEl) return;
   titleEl.classList.remove("scrolling");
   requestAnimationFrame(() => {
     const wrap = titleEl.parentElement;
@@ -435,6 +513,17 @@ function updateTrackHeader() {
       titleEl.classList.add("scrolling");
     }
   });
+}
+
+function updateTrackHeader() {
+  const titleEl = $("track-title");
+  if (!state.track) {
+    titleEl.textContent = "LyricOverlay";
+    titleEl.classList.remove("scrolling");
+    return;
+  }
+  titleEl.textContent = state.track.display_title || state.track.raw_title || "LyricOverlay";
+  updateTitleMarquee();
 
   // Show dedicated album art only when not playing internal or mirrored MV video
   const thumbEl = $("video-thumb");
@@ -503,9 +592,11 @@ function playResolvedVideo(resolved) {
   stopVideoElement();
   state.internalVideoActive = true;
   state.mirrorVideoActive = false;
-  video.muted = false;
+  video.muted = state.internalMuted;
+  video.volume = Math.max(0, Math.min(1, (state.internalVolume ?? 100) / 100));
   $("video-thumb").classList.add("hidden");
   $("video-loading-label").classList.add("hidden");
+  renderAudioAndBattery();
 
   // Switch into Video+Lyric mode automatically when launching a video/playlist track
   if (state.config && state.config.display_mode === 2) {
@@ -543,6 +634,7 @@ function playMirrorVideo(mirror) {
       const startSec = Math.max(0, Math.floor(state.position || 0));
       state.mirrorEmbedActive = true;
       state.mirrorVideoActive = true;
+      state.mirrorEmbedLastPos = startSec;
       video.classList.add("hidden");
       thumb.classList.add("hidden");
       emb.classList.remove("hidden");
@@ -647,10 +739,39 @@ async function playNextPlaylistTrack(delta = 1) {
 
 function renderAudioAndBattery() {
   const a = state.audio;
+  const titleEl = $("music-vol-title");
+  const slider = $("vol-slider");
+
+  if (state.internalVideoActive) {
+    const v = Math.round(Math.max(0, Math.min(100, state.internalVolume ?? 100)));
+    $("chip-vol").textContent = state.internalMuted ? "MUTE" : `${v}%`;
+    slider.value = String(v);
+    slider.disabled = false;
+    $("vol-slider-val").textContent = state.internalMuted ? "MUTE" : `${v}%`;
+    if (titleEl) titleEl.textContent = `${tr(lang(), "music_volume_label")} (Video)`;
+  } else if (a) {
+    if (a.music_session_found) {
+      const mv = Math.round(Math.max(0, Math.min(100, a.music_volume_percent ?? 100)));
+      $("chip-vol").textContent = a.music_muted ? "MUTE" : `${mv}%`;
+      slider.value = String(mv);
+      slider.disabled = false;
+      $("vol-slider-val").textContent = a.music_muted ? "MUTE" : `${mv}%`;
+      if (titleEl) {
+        titleEl.textContent = a.music_app_name
+          ? `${tr(lang(), "music_volume_label")} (${a.music_app_name})`
+          : tr(lang(), "music_volume_label");
+      }
+    } else {
+      $("chip-vol").textContent = "--";
+      slider.value = "100";
+      slider.disabled = true;
+      $("vol-slider-val").textContent = "--";
+      if (titleEl) {
+        titleEl.textContent = `${tr(lang(), "music_volume_label")} (${tr(lang(), "no_music_source")})`;
+      }
+    }
+  }
   if (!a) return;
-  $("chip-vol").textContent = a.muted ? "MUTE" : `${a.volume_percent}%`;
-  $("vol-slider").value = String(a.volume_percent);
-  $("vol-slider-val").textContent = `${a.volume_percent}%`;
 
   const btTag = $("chip-bt");
   if (state.batteries && state.batteries.length > 0) {
@@ -721,6 +842,23 @@ function closeAllPopovers() {
   $("app-shell").classList.remove("menu-open");
 }
 
+function formatTempoValue(t) {
+  const n = Math.round(Math.max(0.5, Math.min(2.0, Number(t) || 1.0)) * 1000) / 1000;
+  const s = n.toFixed(3).replace(/0+$/, "");
+  const fracLen = (s.split(".")[1] || "").length;
+  return fracLen <= 2 ? n.toFixed(2) : s;
+}
+
+function parseTempoInput(raw, clamp = true) {
+  let s = String(raw ?? "").trim().replace(/,/g, ".").replace(/x$/i, "");
+  if (!s) return null;
+  if (s.startsWith(".")) s = `0${s}`;
+  const v = Number(s);
+  if (!Number.isFinite(v)) return null;
+  const val = clamp ? Math.max(0.5, Math.min(2.0, v)) : v;
+  return Math.round(val * 1000) / 1000;
+}
+
 function populateSettingsForm() {
   const c = state.config;
   if (!c) return;
@@ -745,6 +883,13 @@ function populateSettingsForm() {
   $("cfg-device-offset").value = String(curDevOff);
   $("lbl-dev-offset").textContent = `${tr(lang(), "device_offset_label")} (${state.audio?.default_device_name || "Default"})`;
   $("cfg-auto-remix").checked = !!c.auto_remix_sync;
+  const curTrackKey = state.track?.track_key || "";
+  const curTempo =
+    (curTrackKey && Number.isFinite(c.track_tempos?.[curTrackKey]) ? c.track_tempos[curTrackKey] : null) ??
+    (Number.isFinite(state.tempoScale) && state.tempoScale > 0 ? state.tempoScale : 1.0);
+  const clampedTempo = Math.round(Math.max(0.5, Math.min(2.0, curTempo)) * 1000) / 1000;
+  $("cfg-manual-tempo").value = String(clampedTempo);
+  $("cfg-manual-tempo-num").value = formatTempoValue(clampedTempo);
   $("cfg-beat-sync").checked = !!c.enable_audio_beat_sync;
   $("cfg-fp").checked = !!c.enable_audio_fingerprint;
   $("cfg-whisper").checked = !!c.enable_whisper_align;
@@ -835,6 +980,19 @@ async function saveSettingsFromForm() {
   c.whisper_model_path = $("cfg-whisper-path").value.trim();
 
   try {
+    const manualParsed = parseTempoInput($("cfg-manual-tempo-num")?.value);
+    if (manualParsed !== null) {
+      const applied = await invoke("set_manual_tempo", { tempo: manualParsed }).catch(() => manualParsed);
+      state.tempoScale = applied;
+      if (state.track?.track_key) {
+        c.track_tempos = { ...(c.track_tempos || {}) };
+        if (Math.abs(applied - 1.0) < 0.0005) {
+          delete c.track_tempos[state.track.track_key];
+        } else {
+          c.track_tempos[state.track.track_key] = applied;
+        }
+      }
+    }
     state.capabilities = await invoke("update_config", { newConfig: c });
     state.config = c;
     applyI18n();
@@ -1044,6 +1202,12 @@ function bindEvents() {
   // Settings, Lock/Ghost, Overflow & Compact Hamburger Menu, Window Controls
   $("btn-settings").onclick = () => openModal("modal-settings");
   $("m-open-settings").onclick = () => openModal("modal-settings");
+  $("remix-badge").style.cursor = "pointer";
+  $("remix-badge").onclick = () => {
+    openModal("modal-settings");
+    const syncTab = document.querySelector('#settings-tabs .tab-btn[data-tab="st-sync"]');
+    syncTab?.click();
+  };
   $("btn-wrong-lyrics").onclick = () => openModal("modal-wrong");
   $("playlist-pill").onclick = () => openModal("modal-playlist");
 
@@ -1068,15 +1232,35 @@ function bindEvents() {
   $("btn-more").onclick = (ev) => toggleOverflow(ev, false);
   $("pill-more").onclick = (ev) => toggleOverflow(ev, false);
   $("btn-compact-menu").onclick = (ev) => toggleOverflow(ev, true);
+  // Auto-scale typography smoothly whenever #lyric-stage changes size (resize, maximize, Video pane toggle)
+  let typoRaf = 0;
+  const scheduleTypoUpdate = () => {
+    if (typoRaf) return;
+    typoRaf = requestAnimationFrame(() => {
+      typoRaf = 0;
+      updateResponsiveTypography();
+    });
+  };
+  if (typeof ResizeObserver !== "undefined" && $("lyric-stage")) {
+    const ro = new ResizeObserver(scheduleTypoUpdate);
+    ro.observe($("lyric-stage"));
+  }
+  let marqueeTimer = null;
   window.addEventListener("resize", () => {
     if (window.innerWidth > 550) {
       $("overflow-menu")?.classList.remove("anchor-left");
     }
+    scheduleTypoUpdate();
+    clearTimeout(marqueeTimer);
+    marqueeTimer = setTimeout(updateTitleMarquee, 160);
   });
 
   $("btn-win-min").onclick = () => invoke("window_minimize");
   $("pill-min").onclick = () => invoke("window_minimize");
-  $("btn-win-max").onclick = () => invoke("window_toggle_maximize");
+  $("btn-win-max").onclick = async () => {
+    const isMax = await invoke("window_toggle_maximize").catch(() => null);
+    if (typeof isMax === "boolean") applyMaximizedUI(isMax);
+  };
   $("pill-restore").onclick = () => invoke("set_dock_mode", { mode: "off" });
   $("btn-win-close").onclick = () => invoke("window_close_app");
   $("pill-close").onclick = () => invoke("window_close_app");
@@ -1179,15 +1363,53 @@ function bindEvents() {
       renderAudioAndBattery();
     }
   };
-  $("vol-slider").oninput = (ev) => {
-    const val = Number(ev.target.value);
-    $("vol-slider-val").textContent = `${val}%`;
-    $("chip-vol").textContent = `${val}%`;
-    invoke("set_master_volume", { percent: val }).catch(() => {});
+  // Music-Only Volume Slider & Mute (adjusts ONLY the music app or internal player — NEVER PC master volume!)
+  const applyMusicVolume = (val) => {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+    $("vol-slider").value = String(pct);
+    $("vol-slider-val").textContent = `${pct}%`;
+    $("chip-vol").textContent = `${pct}%`;
+    if (state.internalVideoActive) {
+      state.internalVolume = pct;
+      state.internalMuted = pct === 0;
+      const v = $("video-player");
+      if (v) {
+        v.volume = pct / 100;
+        v.muted = pct === 0;
+      }
+    } else {
+      if (state.audio) {
+        state.audio.music_volume_percent = pct;
+        if (pct > 0) state.audio.music_muted = false;
+      }
+      invoke("set_music_volume", { percent: pct }).catch(() => {});
+    }
   };
+
+  $("vol-slider").oninput = (ev) => applyMusicVolume(ev.target.value);
+  $("btn-audio-chip").addEventListener(
+    "wheel",
+    (ev) => {
+      ev.preventDefault();
+      if (!state.internalVideoActive && !state.audio?.music_session_found) return;
+      const cur = state.internalVideoActive
+        ? state.internalVolume ?? 100
+        : state.audio?.music_volume_percent ?? 100;
+      const delta = ev.deltaY < 0 ? 5 : -5;
+      applyMusicVolume(cur + delta);
+    },
+    { passive: false }
+  );
   $("btn-mute-toggle").onclick = async () => {
-    const nextMute = !(state.audio?.muted);
-    await invoke("set_master_mute", { muted: nextMute }).catch(() => {});
+    if (state.internalVideoActive) {
+      state.internalMuted = !state.internalMuted;
+      const v = $("video-player");
+      if (v) v.muted = state.internalMuted;
+      renderAudioAndBattery();
+      return;
+    }
+    const nextMute = !(state.audio?.music_muted);
+    await invoke("set_music_mute", { muted: nextMute }).catch(() => {});
     const [a, b] = await invoke("get_audio_and_battery");
     state.audio = a;
     state.batteries = b;
@@ -1229,14 +1451,50 @@ function bindEvents() {
     });
   });
 
-  // Settings form live range indicators + Save + Manual Tempo
+  // Settings form live range indicators + Save + High-Precision Decimal Manual Tempo
   $("cfg-font-size").oninput = (e) => ($("cfg-font-size-val").textContent = `${e.target.value}px`);
   $("cfg-bg-opacity").oninput = (e) => ($("cfg-bg-opacity-val").textContent = `${e.target.value}%`);
-  $("cfg-manual-tempo").oninput = (e) => {
-    const t = Number(e.target.value) / 100;
-    $("cfg-manual-tempo-val").textContent = `${t.toFixed(2)}x`;
-    invoke("set_manual_tempo", { tempo: t }).catch(() => {});
+
+  const applyManualTempoUI = (tempo, syncInputBox = true) => {
+    const clamped = Math.round(Math.max(0.5, Math.min(2.0, tempo)) * 1000) / 1000;
+    state.tempoScale = clamped;
+    $("cfg-manual-tempo").value = String(clamped);
+    if (syncInputBox) {
+      $("cfg-manual-tempo-num").value = formatTempoValue(clamped);
+    }
+    invoke("set_manual_tempo", { tempo: clamped }).catch(() => {});
   };
+
+  $("cfg-manual-tempo").oninput = (e) => {
+    const t = Number(e.target.value);
+    if (Number.isFinite(t)) applyManualTempoUI(t, true);
+  };
+  $("cfg-manual-tempo-num").addEventListener("input", (e) => {
+    const raw = String(e.target.value || "").trim();
+    // Allow user to type intermediate decimal states like "0", ".", "0.", "0," without jumping
+    if (!raw || raw.endsWith(".") || raw.endsWith(",")) return;
+    const rawVal = parseTempoInput(raw, false);
+    if (rawVal !== null && rawVal >= 0.5 && rawVal <= 2.0) {
+      applyManualTempoUI(rawVal, false);
+    }
+  });
+  $("cfg-manual-tempo-num").addEventListener("change", (e) => {
+    const parsed = parseTempoInput(e.target.value);
+    applyManualTempoUI(parsed !== null ? parsed : 1.0, true);
+  });
+  $("cfg-manual-tempo-num").addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const step = e.altKey ? 0.005 : e.shiftKey ? 0.05 : 0.01;
+      const cur = parseTempoInput(e.target.value) ?? state.tempoScale ?? 1.0;
+      applyManualTempoUI(cur + (e.key === "ArrowUp" ? step : -step), true);
+    } else if (e.key === "Enter") {
+      const parsed = parseTempoInput(e.target.value);
+      applyManualTempoUI(parsed !== null ? parsed : 1.0, true);
+    }
+  });
+  $("btn-tempo-reset").onclick = () => applyManualTempoUI(1.0, true);
+
   $("btn-save-settings").onclick = saveSettingsFromForm;
 
   // Updater buttons
@@ -1415,10 +1673,14 @@ function bindEvents() {
     }
   };
 
-  // Keyboard shortcuts local to overlay window (Ctrl+Shift+D Debug HUD, Esc closes non-mandatory modals)
-  window.addEventListener("keydown", (ev) => {
+  // Keyboard shortcuts local to overlay window (F11 Maximize/Restore, Ctrl+Shift+D Debug HUD, Esc closes modals)
+  window.addEventListener("keydown", async (ev) => {
     if (state.mandatoryUpdateActive) return;
-    if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyD") {
+    if (ev.key === "F11") {
+      ev.preventDefault();
+      const isMax = await invoke("window_toggle_maximize").catch(() => null);
+      if (typeof isMax === "boolean") applyMaximizedUI(isMax);
+    } else if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyD") {
       ev.preventDefault();
       toggleDebugHud();
     } else if (ev.key === "Escape") {
@@ -1494,10 +1756,20 @@ async function subscribeBackendEvents() {
       if (state.mirrorEmbedActive) {
         const emb = $("video-embed");
         const nowMs = Date.now();
-        if (emb?.contentWindow && nowMs - state.mirrorEmbedLastSync > 2000) {
+        if (emb?.contentWindow && nowMs - state.mirrorEmbedLastSync > 1800) {
+          const dtSec = (nowMs - state.mirrorEmbedLastSync) / 1000;
+          const expectedPos = t.is_playing ? (state.mirrorEmbedLastPos || 0) + dtSec : (state.mirrorEmbedLastPos || 0);
+          const posDrift = Number.isFinite(t.position) ? Math.abs(t.position - expectedPos) : 0;
           state.mirrorEmbedLastSync = nowMs;
-          const cmd = t.is_playing ? "playVideo" : "pauseVideo";
+          state.mirrorEmbedLastPos = Number.isFinite(t.position) ? t.position : expectedPos;
           try {
+            if (Number.isFinite(t.position) && posDrift > 3.2) {
+              emb.contentWindow.postMessage(
+                JSON.stringify({ event: "command", func: "seekTo", args: [Math.max(0, t.position), true] }),
+                "*"
+              );
+            }
+            const cmd = t.is_playing ? "playVideo" : "pauseVideo";
             emb.contentWindow.postMessage(JSON.stringify({ event: "command", func: cmd, args: [] }), "*");
           } catch {}
         }
@@ -1533,7 +1805,7 @@ async function subscribeBackendEvents() {
       $("debug-hud").textContent =
         `GSMTC Raw : ${d.raw_gsmtc_pos.toFixed(3)}s (age ${Math.round(d.last_updated_age_ms)}ms)\n` +
         `Comp/Local: ${d.compensated_pos.toFixed(3)}s / ${d.local_clock_pos.toFixed(3)}s (drift ${d.drift_ms.toFixed(1)}ms)\n` +
-        `LRC / Rate: ${t.lrc_time.toFixed(3)}s | ${d.playback_rate.toFixed(2)}x (slew ${d.slew_rate.toFixed(2)}x)\n` +
+        `LRC / Rate: ${t.lrc_time.toFixed(3)}s | ${formatTempoValue(d.playback_rate)}x (tempo ${formatTempoValue(t.tempo_scale)}x, slew ${d.slew_rate.toFixed(2)}x)\n` +
         `Offsets   : total ${d.total_offset_ms}ms (LA:${d.lookahead_ms} Dev:${d.device_offset_ms} Trk:${d.track_offset_ms})\n` +
         `WASAPI DSP: ${t.dsp_state} | ${bpmTxt} | ${t.mode_badge || "Original"}`;
     }
@@ -1551,6 +1823,7 @@ async function subscribeBackendEvents() {
     state.lyrics = null;
     state.translation = null;
     $("lyric-stage").classList.remove("has-subtitles");
+    updateResponsiveTypography();
     clearLyricViewport();
     updateTrackHeader();
     updateWrongButtonVisibility();
@@ -1585,6 +1858,10 @@ async function subscribeBackendEvents() {
   await listen("translation-updated", ({ payload }) => {
     state.translation = payload;
     refreshTranslationBindings();
+  });
+
+  await listen("maximized-changed", ({ payload }) => {
+    applyMaximizedUI(!!payload);
   });
 
   await listen("config-updated", ({ payload }) => {
@@ -1679,6 +1956,7 @@ async function init() {
   state.translation = boot.current_translation;
   state.ghostMode = boot.ghost_mode;
   state.debugHud = boot.debug_hud;
+  applyMaximizedUI(!!boot.window_maximized);
 
   applyI18n();
   applyVisualConfig();

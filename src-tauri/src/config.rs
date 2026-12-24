@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "LyricOverlay";
-pub const APP_VERSION: &str = "v1.0.6";
+pub const APP_VERSION: &str = "v1.0.7";
 pub const GITHUB_REPO: &str = "quanganh296/MyLyricForMusic";
 /// Default Cloudflare Worker shared proxy URL baked in for all public users (no personal API key required).
 pub const DEFAULT_PROXY_URL: &str = "https://lyricoverlay-proxy.lyricoverlay-qn.workers.dev";

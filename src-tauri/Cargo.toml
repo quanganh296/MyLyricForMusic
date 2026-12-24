@@ -1,6 +1,6 @@
 [package]
 name = "lyric_overlay"
-version = "1.0.6"
+version = "1.0.7"
 description = "LyricOverlay - Calm Floating Lyrics, Karaoke, Video & Adaptive Beat Sync for Windows"
 authors = ["quanganh296"]
 edition = "2021"

@@ -165,6 +165,7 @@ impl PlaybackClock {
             duration,
         );
 
+        let prev_raw_pos = self.last_raw_pos;
         self.last_raw_pos = raw_pos;
         self.last_compensated_pos = target_pos;
         self.last_age_ms = age_ms;
@@ -198,6 +199,18 @@ impl PlaybackClock {
             return;
         }
 
+        // Guard stale zero-LastUpdatedTime polls: some browser builds occasionally report
+        // LastUpdatedTime == 0 with an unchanged raw_position between timeline heartbeats.
+        // Never snap the local monotonic clock backward on an identical stale raw_position!
+        if was_playing
+            && last_updated_utc_ms <= 0
+            && (raw_pos - prev_raw_pos).abs() < 0.02
+            && err < 0.0
+            && err > -4.0
+        {
+            return;
+        }
+
         // Guard resume jitter: when transitioning paused -> playing, if GSMTC briefly reports
         // a stale timestamp slightly behind our paused position (within 1.5s), stay anchored gently.
         if !was_playing && err < 0.0 && err > -1.5 && age_ms > 500.0 {
@@ -208,20 +221,20 @@ impl PlaybackClock {
             return;
         }
 
-        if err.abs() >= 0.20 {
-            // Large jump (user seek / track switch / cold resume): snap immediately
+        if err.abs() >= 0.15 {
+            // Seek / track switch / noticeable drift: snap immediately so lyrics lock onto the beat!
             self.anchor_pos = target_pos;
             self.anchor_instant = now_mono;
             self.slew_rate_adjust = 0.0;
             self.slew_duration_sec = 0.0;
-        } else if err.abs() >= 0.015 {
-            // Exact bounded slew over 0.50s: eliminates micro-jumps with ZERO overshoot afterward!
-            let dur = 0.50;
-            let adj = (err / dur).clamp(-0.35, 0.35);
+        } else if err.abs() >= 0.012 {
+            // Tight bounded slew over 0.35s: absorbs micro-jitter quickly with ZERO overshoot afterward!
+            let dur = 0.35;
+            let adj = (err / dur).clamp(-0.42, 0.42);
             self.anchor_pos = local_now;
             self.anchor_instant = now_mono;
             self.slew_rate_adjust = adj;
-            self.slew_duration_sec = if adj.abs() > 1e-6 { (err / adj).clamp(0.0, 0.85) } else { 0.0 };
+            self.slew_duration_sec = if adj.abs() > 1e-6 { (err / adj).clamp(0.0, 0.60) } else { 0.0 };
         } else {
             self.anchor_pos = local_now;
             self.anchor_instant = now_mono;
@@ -281,37 +294,59 @@ mod win_gsmtc {
         (universal_time_100ns - EPOCH_DIFF_100NS) / 10_000
     }
 
+    /// Returns true if a GSMTC session belongs to LyricOverlay's own embedded WebView2 video mirror.
+    /// Ignoring self sessions prevents Video Mode's muted MV iframe/player from hijacking Chrome/Spotify
+    /// or causing playback freezes when shrinking/focusing the overlay!
+    fn is_self_session(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+        let app_id = session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string().to_lowercase())
+            .unwrap_or_default();
+        app_id.contains("lyricoverlay")
+            || app_id.contains("webview2")
+            || app_id.contains("msedgewebview")
+    }
+
     fn pick_best_session(
         mgr: &GlobalSystemMediaTransportControlsSessionManager,
     ) -> Option<GlobalSystemMediaTransportControlsSession> {
+        let mut fallback_paused: Option<GlobalSystemMediaTransportControlsSession> = None;
+
         if let Ok(cur) = mgr.GetCurrentSession() {
-            if let Ok(info) = cur.GetPlaybackInfo() {
-                if info.PlaybackStatus().ok()
-                    == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                {
-                    return Some(cur);
+            if !is_self_session(&cur) {
+                if let Ok(info) = cur.GetPlaybackInfo() {
+                    if info.PlaybackStatus().ok()
+                        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    {
+                        return Some(cur);
+                    }
                 }
+                fallback_paused = Some(cur);
             }
-            // Check if another session is actively Playing
-            if let Ok(sessions) = mgr.GetSessions() {
-                let count = sessions.Size().unwrap_or(0);
-                for i in 0..count {
-                    if let Ok(s) = sessions.GetAt(i) {
-                        if let Ok(info) = s.GetPlaybackInfo() {
-                            if info.PlaybackStatus().ok()
-                                == Some(
-                                    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
-                                )
-                            {
-                                return Some(s);
-                            }
+        }
+
+        // Check all active external sessions (preferring any actively Playing external session!)
+        if let Ok(sessions) = mgr.GetSessions() {
+            let count = sessions.Size().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(s) = sessions.GetAt(i) {
+                    if is_self_session(&s) {
+                        continue;
+                    }
+                    if let Ok(info) = s.GetPlaybackInfo() {
+                        if info.PlaybackStatus().ok()
+                            == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                        {
+                            return Some(s);
                         }
+                    }
+                    if fallback_paused.is_none() {
+                        fallback_paused = Some(s);
                     }
                 }
             }
-            return Some(cur);
         }
-        None
+        fallback_paused
     }
 
     fn read_thumbnail_data_url(
@@ -620,7 +655,7 @@ mod win_gsmtc {
                                         }
                                     }
                                 }
-                                _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {}
                             }
                         }
                     });

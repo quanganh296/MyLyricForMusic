@@ -188,7 +188,7 @@ static REMIX_HINT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:\b(?:remix|rmx|bootleg|cukak|orinn|vinahouse|edm|house|mashup|nonstop|bass\s*boost(?:ed)?|dj\b|club\s*mix|tiktok\s*remix|mew\s*amazing)\b|nhạc\s*remix|bản\s*remix|nhạc\s*sàn|bản\s*phối)").unwrap()
 });
 static EXPLICIT_SPEED_X_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(0\.[6-9]\d?|1\.[0-5]\d?)\s*x\b").unwrap()
+    Regex::new(r"(?i)(?:^|[\s(\[\-–—])((?:[01]\.\d{1,3}|2\.0{1,2}|\.\d{1,3}))\s*x\b").unwrap()
 });
 static EXPLICIT_SPEED_PCT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:speed|tempo|nhanh|chậm|slow)\s*[:=]?\s*(\d{2,3})\s*%").unwrap()
@@ -214,7 +214,16 @@ static BY_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
 static PAREN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\(\[\{（［]([^)\]\}）］]*)[\)\]\}）］]").unwrap());
 static LENT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"【([^】]*)】").unwrap());
 static CJK_QUOTE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[「『《〈]([^」』》〉]{1,60})[」』》〉]").unwrap());
-static SEG_SPLIT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*[|｜│┃║]\s*|\s+//\s+|\s+[-–—－]\s+|\s+[–—－]|[–—－]\s+").unwrap());
+static DECOR_SYMBOL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"[\u{2600}-\u{27BF}\u{1F300}-\u{1FAFF}\u{FE0E}\u{FE0F}]+").unwrap()
+});
+static LEADING_BRACKET_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^\s*(?:\(([^()]{1,90})\)|\[([^\[\]]{1,90})\]|【([^】]{1,90})】|（([^（）]{1,90})）|［([^［］]{1,90})］)\s*(.+)$").unwrap()
+});
+static CONTEXT_BRACKET_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:/|\b(?:ost|op\s*\d*|ed\s*\d*|opening|ending|anime|movie|theme|amv|mad|vietsub|engsub|lyrics?|sub|nightcore|daycore|tiktok|douyin|your\s+name|kimi\s+no\s+na\s+wa|shigatsu|kimetsu|demon\s+slayer|naruto|one\s+piece|attack\s+on\s+titan|jujutsu|chainsaw|oshi\s+no\s+ko|spy\s*x\s*family|frieren|bleach|genshin|honkai)\b|君の名は|鬼滅|進撃|呪術|推しの子|天気の子|すずめ)").unwrap()
+});
+static SEG_SPLIT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*[|｜│┃║•●]\s*|\s+//\s+|\s+/\s+|\s+[-–—－]\s+|\s+[–—－]|[–—－]\s+").unwrap());
 static ASYM_DASH_SPLIT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+-\s*|\s*-\s+").unwrap());
 static TOPIC_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\s*-\s*topic$").unwrap());
 static LRC_TS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(\d+):(\d+)(?:[.:](\d+))?\]").unwrap());
@@ -331,11 +340,51 @@ fn fold_trad_to_simp_cjk(c: char) -> char {
 /// - `Dữ Thiên Tề (Sánh Ngang Trời) - Chỉ Tiêm Tiếu (指尖笑) | 新·与天齐`
 /// - `[Vietsub] Đại ngư - Châu Thâm | 周深 - 大鱼`
 /// - `[Vietsub] Mang Chủng || 芒種 - 音闕詩聽 (feat.趙方婧)`
+/// Strips leading context/series/anime brackets (e.g. `(君の名は / Kimi no Na wa)`, `[Your Name OST]`,
+/// `[Vietsub + Lyrics]`) when followed by the actual song title + artist, while PRESERVING Japanese
+/// `【Artist】SongTitle` patterns where only a single song title segment follows the bracket!
+pub fn strip_leading_context_brackets(raw: &str) -> String {
+    let mut cur = raw.trim().to_string();
+    for _ in 0..4 {
+        let Some(caps) = LEADING_BRACKET_RE.captures(&cur) else {
+            break;
+        };
+        let inner = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .or_else(|| caps.get(5))
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
+        let rest = caps.get(6).map(|m| m.as_str().trim()).unwrap_or("");
+        if rest.chars().count() < 3 {
+            break;
+        }
+        let rest_content_segs = SEG_SPLIT_RE
+            .split(rest)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !is_pure_noise_segment(s))
+            .count();
+        let should_strip = is_pure_noise_segment(inner)
+            || is_record_label_or_channel(inner)
+            || CONTEXT_BRACKET_RE.is_match(inner)
+            || rest_content_segs >= 2;
+        if should_strip {
+            cur = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 pub fn extract_native_intl_hypothesis(raw_title: &str, base_parsed: &ParsedTrack) -> Option<ParsedTrack> {
-    if !has_intl_script(raw_title) {
+    let cleaned_lead = strip_leading_context_brackets(&DECOR_SYMBOL_RE.replace_all(raw_title, " "));
+    if !has_intl_script(&cleaned_lead) {
         return None;
     }
-    let norm_raw = raw_title.replace('\u{3000}', " ");
+    let norm_raw = cleaned_lead.replace('\u{3000}', " ");
     let no_hash = HASHTAG_RE.replace_all(&norm_raw, " ");
     let no_noise = PURE_NOISE_RE.replace_all(&no_hash, " ");
 
@@ -490,8 +539,9 @@ pub fn fuzzy_text_similarity(a: &str, b: &str) -> f64 {
     let tb: HashSet<&str> = nb.split_whitespace().collect();
     let tset = if !ta.is_empty() && !tb.is_empty() {
         let inter = ta.intersection(&tb).count() as f64;
-        let denom = ta.len().min(tb.len()) as f64;
-        (inter / denom) * 100.0
+        // Dice coefficient prevents short unrelated titles ("Get Away With Anything") from getting
+        // a bogus 100% overlap score against longer unrelated sentences ("She can get away with anything").
+        ((2.0 * inter) / (ta.len() + tb.len()) as f64) * 100.0
     } else {
         full
     };
@@ -575,17 +625,35 @@ fn strip_noise_from_segment(seg: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let s = PAREN_RE.replace_all(s, |caps: &regex::Captures| {
-        if is_pure_noise_segment(&caps[1]) { " ".to_string() } else { caps[0].to_string() }
+    let s = DECOR_SYMBOL_RE.replace_all(s, " ");
+    let s = PAREN_RE.replace_all(&s, |caps: &regex::Captures| {
+        if is_pure_noise_segment(&caps[1]) || CONTEXT_BRACKET_RE.is_match(&caps[1]) {
+            " ".to_string()
+        } else {
+            caps[0].to_string()
+        }
     });
     let s = LENT_RE.replace_all(&s, |caps: &regex::Captures| {
-        if is_pure_noise_segment(&caps[1]) { " ".to_string() } else { format!(" {} ", caps[1].trim()) }
+        if is_pure_noise_segment(&caps[1]) || CONTEXT_BRACKET_RE.is_match(&caps[1]) {
+            " ".to_string()
+        } else {
+            format!(" {} ", caps[1].trim())
+        }
     });
     let s = PURE_NOISE_RE.replace_all(&s, " ");
     let s = REMIX_STRIP_RE.replace_all(&s, " ");
     let s = WS_RE.replace_all(&s, " ");
-    s.trim_matches(|c: char| "-|:+&·•—–｜：／/\"'“”‘’ \t".contains(c))
-        .to_string()
+    let mut trimmed = s
+        .trim_matches(|c: char| "-|:+&·•●—–｜：／/\"'“”‘’ \t".contains(c))
+        .to_string();
+    // Clean stray unmatched closing or opening parentheses left from broken bracket pairs
+    if trimmed.contains(')') && !trimmed.contains('(') {
+        trimmed = trimmed.replace(')', " ");
+    }
+    if trimmed.contains('(') && !trimmed.contains(')') {
+        trimmed = trimmed.replace('(', " ");
+    }
+    WS_RE.replace_all(&trimmed, " ").trim().to_string()
 }
 
 pub fn classify_track_version(
@@ -597,8 +665,14 @@ pub fn classify_track_version(
 
     let mut explicit_scale: Option<f64> = None;
     if let Some(caps) = EXPLICIT_SPEED_X_RE.captures(t) {
-        if let Ok(v) = caps[1].parse::<f64>() {
-            if (0.65..=1.50).contains(&v) && (v - 1.0).abs() >= 0.03 {
+        let raw_num = caps[1].trim();
+        let normalized_num = if raw_num.starts_with('.') {
+            format!("0{raw_num}")
+        } else {
+            raw_num.to_string()
+        };
+        if let Ok(v) = normalized_num.parse::<f64>() {
+            if (0.50..=2.00).contains(&v) && (v - 1.0).abs() >= 0.01 {
                 explicit_scale = Some((v * 1000.0).round() / 1000.0);
             }
         }
@@ -643,13 +717,17 @@ pub fn parse_track_metadata(
     raw_artist: &str,
     ytdlp_meta: Option<&YtDlpMeta>,
 ) -> ParsedTrack {
-    let raw_t = HASHTAG_RE
-        .replace_all(&raw_title.replace('\u{3000}', " "), " ")
+    let raw_t_full = DECOR_SYMBOL_RE
+        .replace_all(&HASHTAG_RE.replace_all(&raw_title.replace('\u{3000}', " "), " "), " ")
         .trim()
         .to_string();
-    let raw_a = raw_artist.replace('\u{3000}', " ").trim().to_string();
-    let is_mv = MV_RE.is_match(&raw_t);
-    let (version_kind, explicit_tempo_scale, remix_producer) = classify_track_version(&raw_t, &raw_a);
+    let raw_a = DECOR_SYMBOL_RE
+        .replace_all(&raw_artist.replace('\u{3000}', " "), " ")
+        .trim()
+        .to_string();
+    let is_mv = MV_RE.is_match(&raw_t_full);
+    let (version_kind, explicit_tempo_scale, remix_producer) = classify_track_version(&raw_t_full, &raw_a);
+    let raw_t = strip_leading_context_brackets(&raw_t_full);
 
     if let Some(meta) = ytdlp_meta {
         let yt_track = if !meta.track.trim().is_empty() {
@@ -739,6 +817,7 @@ pub fn parse_track_metadata(
             return " ".to_string();
         }
         if is_pure_noise_segment(inner)
+            || CONTEXT_BRACKET_RE.is_match(inner)
             || REMIX_HINT_RE.is_match(inner)
             || SPEED_UP_RE.is_match(inner)
             || SLOWED_RE.is_match(inner)
@@ -748,7 +827,11 @@ pub fn parse_track_metadata(
         caps[0].to_string()
     });
     let work = LENT_RE.replace_all(&work, |caps: &regex::Captures| {
-        if is_pure_noise_segment(&caps[1]) { " ".to_string() } else { format!(" | {} | ", caps[1].trim()) }
+        if is_pure_noise_segment(&caps[1]) || CONTEXT_BRACKET_RE.is_match(&caps[1]) {
+            " ".to_string()
+        } else {
+            format!(" | {} | ", caps[1].trim())
+        }
     });
     let work = Regex::new(r"[「」『』《》〈〉]").unwrap().replace_all(&work, " ");
 
@@ -894,12 +977,29 @@ pub fn parse_track_metadata(
         if !by_indices.is_empty() && title_idx.is_none() {
             artist_idx = Some(by_indices[0]);
             title_idx = (0..content_segments.len()).find(|&i| Some(i) != artist_idx);
-        } else if !feat_indices.is_empty() && title_idx.is_none() {
-            artist_idx = Some(feat_indices[0]);
-            title_idx = (0..content_segments.len()).find(|&i| Some(i) != artist_idx);
         } else if !chan_indices.is_empty() && title_idx.is_none() {
+            // Channel match is stronger than `ft.` so "Powfu - death bed ft. beabadoobee" keeps Powfu as artist!
             artist_idx = Some(chan_indices[0]);
             title_idx = (0..content_segments.len()).find(|&i| Some(i) != artist_idx);
+        } else if !feat_indices.is_empty() && title_idx.is_none() {
+            let fi = feat_indices[0];
+            // If 2 segments and seg[1] is "Song Title ft. Guest" (without comma-separated artist list),
+            // treat as Artist - Title ft. Guest while keeping order_ambiguous=true for dual-hypothesis check!
+            let seg_fi = &content_segments[fi];
+            if content_segments.len() == 2
+                && fi == 1
+                && INLINE_FEAT_RE.is_match(seg_fi)
+                && !seg_fi.contains(',')
+                && !seg_fi.contains('&')
+                && !seg_fi.contains('、')
+            {
+                artist_idx = Some(0);
+                title_idx = Some(1);
+                order_ambiguous = true;
+            } else {
+                artist_idx = Some(fi);
+                title_idx = (0..content_segments.len()).find(|&i| Some(i) != artist_idx);
+            }
         } else if let Some(ti) = title_idx {
             artist_idx = (0..content_segments.len()).find(|&i| i != ti);
         } else if !ver_matches.is_empty() {
@@ -923,7 +1023,6 @@ pub fn parse_track_metadata(
         if let Some(m) = INLINE_FEAT_RE.captures(t_seg) {
             title_out = t_seg[..m.get(0).unwrap().start()].trim().to_string();
             bracket_feat_artists.extend(split_artist_names(&m[1]));
-            order_ambiguous = false;
         } else {
             title_out = t_seg.clone();
         }
@@ -1166,8 +1265,9 @@ pub fn score_candidate_duration(
         if (0.72..=1.38).contains(&ratio) {
             return (true, 140.0);
         }
-        if (0.58..=1.72).contains(&ratio) {
-            return (true, 30.0);
+        // Remixes of long movie/ballad songs (e.g. 3:35 Maxone Remix vs 5:50 Nandemonaiya movie ver.)
+        if (0.50..=1.80).contains(&ratio) {
+            return (true, 35.0);
         }
         return (false, -600.0);
     }
@@ -1196,7 +1296,7 @@ pub fn validate_lrc_last_timestamp(
     if t_last <= target_dur + 3.5 {
         return (true, 45.0);
     }
-    if allow_remix_fallback && t_last <= (target_dur * 1.52 + 12.0) {
+    if allow_remix_fallback && t_last <= (target_dur * 1.90 + 15.0) {
         return (true, 20.0);
     }
     // Many YouTube uploads fade out or cut 4-18s of instrumental outro earlier than studio audio
@@ -1317,22 +1417,31 @@ pub fn artist_matches(parsed: &ParsedTrack, res_artist: &str) -> (bool, bool, us
             if res_tokens.contains(pnorm.as_str()) || res_norm == pnorm {
                 hits += 1;
             }
-        } else if res_norm.contains(&pnorm) || pnorm.contains(&res_norm) || fuzzy_text_similarity(&pnorm, &res_norm) >= 75.0 {
-            hits += 1;
-        } else if has_intl_script(&pnorm) && has_intl_script(&res_norm) {
-            // For CJK artist stage names (e.g. "是七叔呢" vs "七叔（叶泽浩）"), a 2-char contiguous
-            // CJK overlap is a strong match!
-            let p_chars: Vec<char> = pnorm.chars().filter(|c| !c.is_whitespace()).collect();
-            let mut matched_cjk = false;
-            for w in p_chars.windows(2) {
-                let sub: String = w.iter().collect();
-                if has_intl_script(&sub) && res_norm.contains(&sub) {
-                    matched_cjk = true;
-                    break;
-                }
-            }
-            if matched_cjk {
+        } else {
+            let p_tokens: Vec<&str> = pnorm.split_whitespace().collect();
+            let all_tokens_match = p_tokens.len() >= 2
+                && p_tokens.iter().all(|t| res_tokens.contains(*t));
+            if all_tokens_match
+                || res_norm.contains(&pnorm)
+                || pnorm.contains(&res_norm)
+                || fuzzy_text_similarity(&pnorm, &res_norm) >= 75.0
+            {
                 hits += 1;
+            } else if has_intl_script(&pnorm) && has_intl_script(&res_norm) {
+                // For CJK artist stage names (e.g. "是七叔呢" vs "七叔（叶泽浩）"), a 2-char contiguous
+                // CJK overlap is a strong match!
+                let p_chars: Vec<char> = pnorm.chars().filter(|c| !c.is_whitespace()).collect();
+                let mut matched_cjk = false;
+                for w in p_chars.windows(2) {
+                    let sub: String = w.iter().collect();
+                    if has_intl_script(&sub) && res_norm.contains(&sub) {
+                        matched_cjk = true;
+                        break;
+                    }
+                }
+                if matched_cjk {
+                    hits += 1;
+                }
             }
         }
     }
@@ -1834,13 +1943,14 @@ impl LyricsProvider {
                 (true, 0.0)
             };
 
-            // Cut-intro / YouTube MV intro-outro / shortened edit rescue across ALL 3 sources:
-            // Never discard a REAL synced LRC of the EXACT song & artist just because YouTube
-            // added a cinematic intro/outro or trimmed 20-80s of the album intro!
+            // Cut-intro / YouTube MV intro-outro / shortened edit rescue across ALL 4 sources:
+            // Require confirmed artist match (or near-exact title + moderate diff) so random meme/speech
+            // videos with a 50s duration mismatch NEVER falsely rescue an unrelated song!
             let mut cut_or_mv_rescued = false;
-            if has_real && t_sim >= 78.0 && (art_ok || (!strict_artist && t_sim >= 88.0)) && target_dur > 30.0 {
+            if has_real && t_sim >= 78.0 && target_dur > 30.0 && (art_ok || (!strict_artist && t_sim >= 94.0)) {
                 let diff = (cand_dur - target_dur).abs();
-                if cand_dur > target_dur + 12.0 && cand_dur <= target_dur * 1.90 {
+                let allow_big_cut = art_ok || diff <= 30.0;
+                if allow_big_cut && cand_dur > target_dur + 12.0 && cand_dur <= target_dur * 1.90 {
                     let t_first = lines.first().map(|l| l.time).unwrap_or(0.0);
                     let t_last = lines.last().map(|l| l.time).unwrap_or(0.0);
                     let sung_span = (t_last - t_first).max(0.0);
@@ -1851,7 +1961,7 @@ impl LyricsProvider {
                         ts_delta = 30.0;
                         cut_or_mv_rescued = true;
                     }
-                } else if !dur_ok && diff <= 65.0 && ts_ok {
+                } else if !dur_ok && allow_big_cut && diff <= 65.0 && ts_ok {
                     // Official MV with long intro/outro where title didn't literally include "MV"
                     dur_ok = true;
                     dur_delta = -40.0;
@@ -1869,10 +1979,13 @@ impl LyricsProvider {
                 conf = conf.max(0.76);
             }
             conf = (conf + var_conf_pen).clamp(0.0, 1.0);
-            let same_title_art_pen = if !res_artist.trim().is_empty()
-                && normalize_unicode_text(res_title) == normalize_unicode_text(res_artist)
+            let rt_norm = normalize_unicode_text(res_title);
+            let ra_norm = normalize_unicode_text(res_artist);
+            let same_title_art_pen = if !ra_norm.is_empty()
+                && (rt_norm == ra_norm
+                    || (rt_norm.len() >= 6 && ra_norm.contains(&rt_norm) && res_artist.contains(" - ")))
             {
-                -90.0
+                -110.0
             } else {
                 0.0
             };
@@ -1908,10 +2021,11 @@ impl LyricsProvider {
         }
     }
 
-    /// Stage-2 canonical metadata lookup via Apple iTunes Search API (free, fast, no API key).
+    /// Stage-2 canonical metadata lookup via Apple iTunes Search API (US + Japan in parallel, free, no API key).
     /// Bridges messy YouTube / Anime / Romaji / alias titles (e.g. `Orange 7!!` -> `Orange` / `seven oops`,
-    /// `Cry for me Michita` -> `CRY FOR ME featuring AMI` / `Michita`) into canonical studio metadata!
-    async fn fetch_itunes_canonical(&self, parsed: &ParsedTrack, raw_title: &str) -> Option<ParsedTrack> {
+    /// `Nandemonaiya Kamishiraishi Mone` -> `なんでもないや` / `上白石萌音` AND `Nandemo Naiya` / `Mone Kamishiraishi`)
+    /// into canonical studio metadata in both Latin and native Japanese scripts!
+    async fn fetch_itunes_canonical(&self, parsed: &ParsedTrack, raw_title: &str) -> Vec<ParsedTrack> {
         let mut terms = Vec::new();
         if !parsed.title.is_empty() && !parsed.primary_artist().is_empty() && !parsed.artist_from_channel_only {
             terms.push(format!("{} {}", parsed.title, parsed.primary_artist()));
@@ -1925,64 +2039,134 @@ impl LyricsProvider {
                 terms.push(s);
             }
         }
-        let term = terms.first()?;
-        let url = format!(
-            "https://itunes.apple.com/search?entity=song&limit=4&term={}",
-            urlencoding::encode(term)
-        );
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(4))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let val: serde_json::Value = resp.json().await.ok()?;
-        let results = val.get("results")?.as_array()?;
-        let alt = parsed.swapped_hypothesis();
+        let Some(term) = terms.first() else {
+            return Vec::new();
+        };
+        let enc = urlencoding::encode(term);
+        let url_us = format!("https://itunes.apple.com/search?entity=song&limit=4&term={enc}");
+        let url_jp = format!("https://itunes.apple.com/search?entity=song&country=JP&limit=4&term={enc}");
 
-        for item in results {
-            let t = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let a = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if t.is_empty() || a.is_empty() || Self::is_unwanted_variant(raw_title, t) {
-                continue;
+        let fetch_json = |u: String| {
+            let cli = self.client.clone();
+            async move {
+                let resp = cli.get(&u).timeout(std::time::Duration::from_secs(4)).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.json::<serde_json::Value>().await.ok()
+            }
+        };
+
+        let (us_val, jp_val) = tokio::join!(fetch_json(url_us), fetch_json(url_jp));
+        let alt = parsed.swapped_hypothesis();
+        let req_low = raw_title.to_lowercase();
+
+        let is_bad_variant = |t: &str| {
+            if Self::is_unwanted_variant(raw_title, t) {
+                return true;
             }
             let t_low = t.to_lowercase();
-            if (t_low.contains("cover") || t_low.contains("acoustic") || t_low.contains("remix"))
-                && !raw_title.to_lowercase().contains("cover")
-                && !raw_title.to_lowercase().contains("acoustic")
-            {
-                continue;
-            }
-            // Verify this iTunes hit actually corresponds to our parsed or swapped title/artist!
-            let sim_a = best_title_similarity(&parsed.title, t, a);
-            let sim_b = alt.as_ref().map(|h| best_title_similarity(&h.title, t, a)).unwrap_or(0.0);
-            let (art_ok_a, _, _) = artist_matches(parsed, a);
-            let art_ok_b = alt.as_ref().map(|h| artist_matches(h, a).0).unwrap_or(false);
-            if sim_a.max(sim_b) >= 62.0 || art_ok_a || art_ok_b {
-                let mut artists = split_artist_names(a);
-                if artists.is_empty() {
-                    artists.push(a.to_string());
+            (t_low.contains("cover") || t_low.contains("acoustic") || t_low.contains("remix"))
+                && !req_low.contains("cover")
+                && !req_low.contains("acoustic")
+        };
+
+        let mut us_match: Option<(ParsedTrack, i64)> = None;
+        if let Some(results) = us_val.as_ref().and_then(|v| v.get("results")).and_then(|v| v.as_array()) {
+            for item in results {
+                let t = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let a = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if t.is_empty() || a.is_empty() || is_bad_variant(t) {
+                    continue;
                 }
-                return Some(ParsedTrack {
-                    title: strip_noise_from_segment(t),
-                    artists,
-                    album: item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    label: String::new(),
-                    is_mv: parsed.is_mv,
-                    from_structured_meta: true,
-                    order_ambiguous: false,
-                    artist_from_channel_only: false,
-                    version_kind: parsed.version_kind.clone(),
-                    explicit_tempo_scale: parsed.explicit_tempo_scale,
-                    remix_producer: parsed.remix_producer.clone(),
-                });
+                let sim_a = best_title_similarity(&parsed.title, t, a);
+                let sim_b = alt.as_ref().map(|h| best_title_similarity(&h.title, t, a)).unwrap_or(0.0);
+                let (art_ok_a, _, _) = artist_matches(parsed, a);
+                let art_ok_b = alt.as_ref().map(|h| artist_matches(h, a).0).unwrap_or(false);
+                if sim_a.max(sim_b) >= 58.0 || art_ok_a || art_ok_b {
+                    let mut artists = split_artist_names(a);
+                    if artists.is_empty() {
+                        artists.push(a.to_string());
+                    }
+                    let ms = item.get("trackTimeMillis").and_then(|v| v.as_i64()).unwrap_or(0);
+                    us_match = Some((
+                        ParsedTrack {
+                            title: strip_noise_from_segment(t),
+                            artists,
+                            album: item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            label: String::new(),
+                            is_mv: parsed.is_mv,
+                            from_structured_meta: true,
+                            order_ambiguous: false,
+                            artist_from_channel_only: false,
+                            version_kind: parsed.version_kind.clone(),
+                            explicit_tempo_scale: parsed.explicit_tempo_scale,
+                            remix_producer: parsed.remix_producer.clone(),
+                        },
+                        ms,
+                    ));
+                    break;
+                }
             }
         }
-        None
+
+        let mut out: Vec<ParsedTrack> = Vec::new();
+        // Check JP iTunes for native Kana/Kanji canonical title + artist (e.g. "なんでもないや" / "上白石萌音")!
+        if let Some(results) = jp_val.as_ref().and_then(|v| v.get("results")).and_then(|v| v.as_array()) {
+            let us_ms = us_match.as_ref().map(|(_, ms)| *ms).unwrap_or(0);
+            let has_explicit_artist_q = !parsed.primary_artist().is_empty() && !parsed.artist_from_channel_only;
+            for (idx, item) in results.iter().enumerate() {
+                let t = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let a = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if t.is_empty() || a.is_empty() || is_bad_variant(t) {
+                    continue;
+                }
+                if !has_intl_script(t) && !has_intl_script(a) {
+                    continue;
+                }
+                let ms = item.get("trackTimeMillis").and_then(|v| v.as_i64()).unwrap_or(0);
+                let dur_correlates = us_ms > 30_000 && ms > 30_000 && (ms - us_ms).abs() <= 3500;
+                let sim_a = best_title_similarity(&parsed.title, t, a);
+                let (art_ok_a, _, _) = artist_matches(parsed, a);
+                // Accept JP native hit if its track duration matches the validated US iTunes hit (±3.5s),
+                // OR title/artist matches directly, OR it's the #1 JP result for an explicit Title+Artist query!
+                if dur_correlates || sim_a >= 62.0 || art_ok_a || (idx == 0 && has_explicit_artist_q && us_match.is_some()) {
+                    let mut artists = split_artist_names(a);
+                    if artists.is_empty() {
+                        artists.push(a.to_string());
+                    }
+                    // Strip trailing "(movie ver.)" / "(TV Size)" suffix cleanly so NetEase & LRCLIB match all versions!
+                    let clean_t = WS_RE
+                        .replace_all(&PAREN_RE.replace_all(t, " "), " ")
+                        .trim()
+                        .to_string();
+                    let final_t = if clean_t.chars().count() >= 2 {
+                        clean_t
+                    } else {
+                        strip_noise_from_segment(t)
+                    };
+                    out.push(ParsedTrack {
+                        title: final_t,
+                        artists,
+                        album: item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        label: String::new(),
+                        is_mv: parsed.is_mv,
+                        from_structured_meta: true,
+                        order_ambiguous: false,
+                        artist_from_channel_only: false,
+                        version_kind: parsed.version_kind.clone(),
+                        explicit_tempo_scale: parsed.explicit_tempo_scale,
+                        remix_producer: parsed.remix_producer.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        if let Some((us_p, _)) = us_match {
+            out.push(us_p);
+        }
+        out
     }
 
     /// Discovers the original native CJK / Japanese / Korean `(title, artist)` for a Vietnamese or
@@ -2437,14 +2621,19 @@ impl LyricsProvider {
         });
 
         // 3. Stage 2 Automatic Rescue: if Stage 1 missed or only found a low-confidence / wrong-artist match,
-        //    run iTunes Canonicalization AND YouTube Bilingual Bridge (e.g. Vietnamese name of a Chinese/
-        //    Japanese/Korean song like "Dữ Thiên Tề - Chỉ Tiêm Tiếu" -> "新·与天齐 - 指尖笑") in parallel!
+        //    run iTunes Canonicalization (US + JP native script bridge!) AND YouTube Bilingual Bridge in parallel!
         if !has_strong_synced {
-            let (itunes_opt, yt_natives) = tokio::join!(
+            let parsed_title_is_latin = !has_intl_script(&parsed.title);
+            let yt_q = if !parsed.primary_artist().is_empty() && !parsed.artist_from_channel_only {
+                format!("{} {}", parsed.title, parsed.primary_artist())
+            } else {
+                parsed.title.clone()
+            };
+            let (itunes_list, yt_natives) = tokio::join!(
                 self.fetch_itunes_canonical(&parsed, title),
                 async {
-                    if !has_cjk_in_title {
-                        self.resolve_bilingual_native_via_youtube(&parsed, title).await
+                    if parsed_title_is_latin {
+                        self.resolve_bilingual_native_via_youtube(&parsed, &yt_q).await
                     } else {
                         Vec::new()
                     }
@@ -2452,12 +2641,13 @@ impl LyricsProvider {
             );
 
             let mut rescue_hyps: Vec<(ParsedTrack, bool)> = Vec::new();
-            for nat in yt_natives {
-                rescue_hyps.push((nat, true));
-            }
-            if let Some(canon) = itunes_opt {
+            // Put iTunes JP/US canonical studio metadata FIRST (highest accuracy for Japanese/Korean/English songs!)
+            for canon in itunes_list {
                 let want_kg = has_intl_script(&canon.title) || has_intl_script(canon.primary_artist());
                 rescue_hyps.push((canon, want_kg));
+            }
+            for nat in yt_natives {
+                rescue_hyps.push((nat, true));
             }
 
             for (rhyp, use_kugou) in rescue_hyps {
@@ -3345,6 +3535,43 @@ mod by_artist_tests {
         assert_eq!(nat_bi.artists, vec!["指尖笑"]);
         assert_eq!(normalize_unicode_text("芒種 音闕詩聽"), normalize_unicode_text("芒种 音阙诗听"));
         assert_eq!(normalize_unicode_text("燕無歇 蔣雪兒"), normalize_unicode_text("燕无歇 蒋雪儿"));
+
+        // 5. Leading anime/movie context bracket + music symbols + reversed Japanese artist order!
+        let raw_anime = "(君の名は / Kimi no Na wa) Nandemonaiya (Maxone Remix) - Kamishiraishi Mone ♪";
+        let p_anime = parse_track_metadata(raw_anime, "Anime Vibes", None);
+        assert_eq!(p_anime.title, "Nandemonaiya");
+        assert_eq!(p_anime.artists, vec!["Kamishiraishi Mone"]);
+        assert_eq!(p_anime.version_kind, "remix");
+        // Must NOT extract the anime movie title "君の名は" as the song title!
+        assert!(extract_native_intl_hypothesis(raw_anime, &p_anime).is_none());
+        // Reversed Japanese name order ("Kamishiraishi Mone" <-> "Mone Kamishiraishi") MUST match!
+        assert!(artist_matches(&p_anime, "Mone Kamishiraishi").0);
+
+        // Preserve Japanese 【Artist】SongTitle when only 1 segment follows the bracket!
+        let p_ado = parse_track_metadata("【Ado】うっせぇわ", "Ado", None);
+        assert_eq!(p_ado.title, "うっせぇわ");
+        assert!(p_ado.artists.iter().any(|a| a == "Ado"));
+
+        // "Artist - Song Title (subtitle) ft. Guest" must NOT swap artist & title!
+        let p_powfu = parse_track_metadata("Powfu - death bed (coffee for your head) (Official Video) ft. beabadoobee", "Powfu", None);
+        assert!(p_powfu.title.to_lowercase().contains("death bed"), "got title={}", p_powfu.title);
+        assert!(p_powfu.artists.iter().any(|a| a.eq_ignore_ascii_case("Powfu")));
+        assert!(p_powfu.artists.iter().any(|a| a.eq_ignore_ascii_case("beabadoobee")));
+
+        // Meme video with 50s duration mismatch and NO artist match must NOT falsely match country song!
+        let p_meme = parse_track_metadata("She can get away with anything 😏", "Guitar Score Memes", None);
+        let meme_lines = vec![
+            LyricLine { time: 7.5, text: "You could steal the keys to a Fastback Ford".into(), words: None },
+            LyricLine { time: 11.0, text: "Ain't no one gonna stop you".into(), words: None },
+            LyricLine { time: 14.0, text: "And let you have it".into(), words: None },
+            LyricLine { time: 17.0, text: "Yeah, it's like you're magic".into(), words: None },
+        ];
+        assert!(
+            LyricsProvider::evaluate_candidate_dual(
+                &p_meme, None, "She can get away with anything 😏", "Get Away With Anything", "Kree Harrison", 177.0, 127.6, &meme_lines, true
+            ).is_none(),
+            "Unrelated 50s-longer country song must be rejected for meme video"
+        );
     }
 
     #[test]
@@ -3444,6 +3671,7 @@ mod by_artist_tests {
             ("See Tình - Hoàng Thùy Linh", "Hoàng Thùy Linh", 185.0, "hoàng thùy linh"),
             ("Mất Kết Nối - Dương Domic", "Dương Domic", 207.0, "dương domic"),
             ("Gurenge - LiSA (Demon Slayer OP)", "Anime Music", 237.0, "lisa"),
+            ("(君の名は / Kimi no Na wa) Nandemonaiya (Maxone Remix) - Kamishiraishi Mone ♪", "Anime Vibes", 215.6, ""),
         ];
 
         let mut passed = 0usize;
